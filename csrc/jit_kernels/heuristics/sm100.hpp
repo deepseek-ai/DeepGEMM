@@ -47,7 +47,9 @@ struct SM100ArchSpec {
                                                   desc.get_mma_kind() != MmaKind::BF16 and
                                                   desc.get_expected_m() <= 128 and
                                                   block_m > 128 and block_m % 128 == 0;
-            const auto layout = Layout{swap_ab, use_small_masked_block_m ? 128 : block_m, block_n, block_k, cluster_m, cluster_n};
+            const auto selected_block_m = use_small_masked_block_m ? 128 : block_m;
+            DG_HOST_ASSERT(block_m % selected_block_m == 0);
+            const auto layout = Layout{swap_ab, selected_block_m, block_n, block_k, cluster_m, cluster_n};
             std::vector<Layout> candidates = {layout};
             return candidates;
         }
