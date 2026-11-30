@@ -107,6 +107,15 @@ static torch::Tensor fp8_fp4_mqa_logits(const std::tuple<torch::Tensor, std::opt
 
     // Allocate output: compressed logits only, the entries beyond a row's valid span are not cleaned
     DG_HOST_ASSERT(max_seqlen_k > 0);
+    // Security (CVE-2026-139817): the device kernel writes each row's valid KV span,
+    // relative to cu_seq_len_k_start, into a logits row of `max_seqlen_k` columns; a true
+    // span wider than that overflows the allocation. The length tensors live on device,
+    // so run the (synchronizing) check only outside CUDA graph capture, where shapes are
+    // fixed by trusted setup.
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+        const auto kv_span = (cu_seq_len_k_end.clamp_max(seq_len_kv) - cu_seq_len_k_start).clamp_min(0);
+        DG_HOST_ASSERT(kv_span.max().item<int64_t>() <= max_seqlen_k);
+    }
     const int block_q = get_mqa_logits_block_q(num_heads);
     const int block_kv = arch_major == 10 ? kMQALogitsSplitKV : 256;
     const int aligned_seq_len = align(seq_len, block_q);
@@ -253,6 +262,13 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
     DG_HOST_ASSERT(batch_size == __batch_size and next_n == _next_n);
     DG_HOST_ASSERT(context_lens.is_contiguous());
     DG_HOST_ASSERT(context_lens.scalar_type() == torch::kInt);
+
+    // Security (CVE-2026-139817): the kernel writes each request's logits across
+    // `max_context_len` columns; a context length exceeding it overflows the allocation.
+    // Validate outside CUDA graph capture (the check synchronizes on the device tensor).
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
+        DG_HOST_ASSERT(context_lens.clamp_min(0).max().item<int64_t>() <= max_context_len);
+    }
 
     // Allocate output
     const int split_kv = arch_major == 10 ? kMQALogitsSplitKV : 256;
