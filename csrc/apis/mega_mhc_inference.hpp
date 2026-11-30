@@ -54,10 +54,12 @@ namespace mhc_layout = layout::mega_mhc;
  *     y_shared_sf together. y_gemm_sf is TMA-aligned column-major,
  *     y_routed_sf is contiguous row-major, and y_shared_sf is the Mega MoE
  *     shared-expert layout and requires shared_sf_block_m > 0.
- *     Split barriers are allocated per stream and must be initialized before
- *     CUDA Graph capture; calls sharing them, including replays of graphs
- *     captured on that stream, must execute in order. The kernel uses the full
- *     SM count and a cooperative launch to guarantee grid-wide progress.
+ *     Split barriers are allocated per stream for eager calls; calls sharing
+ *     them must execute in order. A call made during CUDA Graph capture
+ *     allocates its own split barriers with the lifetime of its scratch and
+ *     zeroes them inside the graph, so capture needs no warm-up and graphs
+ *     may be replayed concurrently on different streams. The kernel uses the
+ *     full SM count and a cooperative launch to guarantee grid-wide progress.
  */
 static void mega_mhc(
     const torch::Tensor& x,
@@ -201,7 +203,7 @@ static void mega_mhc(
     const auto num_bf16_scratch_bytes = needs_bf16_scratch ? static_cast<int64_t>(num_tokens) * hidden * x.element_size() : 0;
     const auto scratch = torch::empty({static_cast<int64_t>(num_mhc_scratch_bytes) + num_bf16_scratch_bytes},
                                       x.options().dtype(torch::kByte));
-    const auto& split_barriers = get_split_barriers(x.options());
+    const auto split_barriers = get_split_barriers(x.options(), num_m_blocks);
 
     // Shifted FP8 is derived from rounded BF16, so FP8-only calls borrow the scratch tail for that numerical boundary.
     const auto y_bf16_storage = needs_bf16_scratch ? scratch.narrow(0, num_mhc_scratch_bytes, num_bf16_scratch_bytes).
