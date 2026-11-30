@@ -263,16 +263,6 @@ def test_mega_mhc_api_contract() -> None:
     for name in names:
         assert_bitwise_equal(outputs[name], expected[name], f'FP8-only: {name}')
 
-    # A stream must initialize its split barriers before CUDA Graph capture
-    outputs = make_outputs(inputs, 'bf16')
-    try:
-        with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=torch.cuda.Stream()):
-            run_mega_mhc(inputs, outputs)
-    except RuntimeError as error:
-        assert 'CaptureStatus::None' in str(error)
-    else:
-        raise AssertionError('Mega mHC must be warmed up before CUDA Graph capture')
-
     # Concurrent kernels on different streams use independent split barriers
     eager_inputs = inputs
     eager_outputs = make_outputs(eager_inputs, 'bf16')
@@ -304,6 +294,33 @@ def test_mega_mhc_api_contract() -> None:
     for stream_idx, outputs in enumerate(stream_outputs):
         check_outputs(outputs, eager_expected, f'Multi-stream {stream_idx}')
 
+    # Graphs captured on one stream replay concurrently on different streams.
+    # Each captured call owns its split barriers, so neither replay can see the
+    # other's barrier lines; capture needs no warm-up on a fresh stream either.
+    capture_stream = torch.cuda.Stream()
+    graph_cases = []
+    for seed in (2029, 2030):
+        graph_inputs, _ = make_inputs(8192, hidden, seed)
+        graph_outputs = make_outputs(graph_inputs, 'bf16')
+        expected_outputs = make_outputs(graph_inputs, 'bf16')
+        run_mega_mhc(graph_inputs, expected_outputs)
+        expected = {name: tensor.clone() for name, tensor in logical_outputs(expected_outputs).items()}
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            run_mega_mhc(graph_inputs, graph_outputs)
+        # Keep the captured inputs alive for the replays below.
+        graph_cases.append((graph, graph_inputs, graph_outputs, expected))
+    torch.cuda.synchronize()
+    replay_streams = (torch.cuda.Stream(), torch.cuda.Stream())
+    for _ in range(20):
+        for (graph, _, _, _), replay_stream in zip(graph_cases, replay_streams):
+            with torch.cuda.stream(replay_stream):
+                graph.replay()
+        for replay_stream in replay_streams:
+            replay_stream.synchronize()
+    for case_idx, (_, _, graph_outputs, expected) in enumerate(graph_cases):
+        check_outputs(graph_outputs, expected, f'Shared capture stream {case_idx}')
+
     # Share a stream while changing token count, split count and output layout
     stream = streams[0]
     cases = []
@@ -325,7 +342,7 @@ def test_mega_mhc_api_contract() -> None:
             run_mega_mhc(inputs, outputs)
         cases.append((graph, inputs, outputs, x_versions, expected))
 
-    # Alternate inputs and interleave graphs and eager calls on the same split barriers.
+    # Alternate inputs and interleave graphs and eager calls on one stream.
     for replay_idx in range(20):
         for graph, inputs, outputs, x_versions, expected in reversed(cases):
             version = replay_idx % 2

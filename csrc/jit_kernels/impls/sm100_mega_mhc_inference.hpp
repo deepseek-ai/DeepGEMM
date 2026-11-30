@@ -76,14 +76,28 @@ static uint32_t get_norm_partitions(const int hidden, const int num_tokens,
             num_token_pairs * num_hidden_packs / num_target_tasks)));
 }
 
-static const torch::Tensor& get_split_barriers(const torch::TensorOptions& options) {
+static torch::Tensor get_split_barriers(const torch::TensorOptions& options, const uint32_t& num_m_blocks) {
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
+
+    // A captured call must not retain the capture stream's buffer: two graphs
+    // captured on one stream would share it and hang when replayed
+    // concurrently on different streams. Each captured call instead allocates
+    // a private buffer with the same lifetime as its scratch, and zeroing the
+    // lines it uses is recorded into the graph, so replays start from cleared
+    // barriers and capture needs no warm-up. The kernel's barrier stride stays
+    // `kNumMaxMBlocks`, so only the allocation beyond `num_m_blocks` is spare.
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None) {
+        const auto split_barriers = torch::empty(
+            {mhc_layout::kNumSplitBarriers, mhc_layout::kNumMaxMBlocks, mhc_layout::kSplitBarrierLineBytes},
+            options.dtype(torch::kByte));
+        split_barriers.narrow(1, 0, num_m_blocks).zero_();
+        return split_barriers;
+    }
+
     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> split_barriers_by_stream;
     auto& split_barriers = split_barriers_by_stream[stream];
     if (not split_barriers.defined()) {
-        // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
         split_barriers = torch::zeros(
             {mhc_layout::kNumSplitBarriers, mhc_layout::kNumMaxMBlocks, mhc_layout::kSplitBarrierLineBytes},
             options.dtype(torch::kByte));
