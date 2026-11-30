@@ -53,7 +53,7 @@ static void sm100_tf32_hc_prenorm_gemm(const torch::Tensor& a,
     while (num_stages > 0) {
         const int smem_a_per_stage = block_m * block_k * static_cast<int>(a.element_size());
         const int smem_b_per_stage = block_n * block_k * static_cast<int>(sizeof(float));
-        const int smem_cd = block_m * swizzle_cd_mode;
+        const int smem_cd = block_m * block_n * static_cast<int>(sizeof(float));
         const int smem_barriers = (num_stages * 4 + 1) * 8;
         const int smem_tmem_ptr = 4;
         smem_size = (smem_a_per_stage + smem_b_per_stage) * num_stages +
