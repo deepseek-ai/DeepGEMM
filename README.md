@@ -202,6 +202,26 @@ The grouped GEMMs above group tokens along the M axis while N and K stay fixed. 
 
 For more information, please refer to the `k_grouped_bf16_gemm_tn_contiguous` function documentation.
 
+Use `use_compact_k=True` on M890 to pass the original expert-grouped BF16 rows.
+Set `use_psum_layout=True`, pass `ks_cpu=None` or `[]`, and give the exclusive ends
+of the unpadded expert intervals as a contiguous device int32 tensor.
+Repeated ends indicate empty experts. Both feature widths must be positive
+multiples of 8, and the BF16 input addresses must be aligned to 128 bytes.
+The AIU stops at each expert's end and zero-fills the tail in shared memory.
+The general compact path skips fully empty MMA fragments. A tuned virtual-tail
+path keeps the padded MMA sequence and obtains zero rows from AIU without
+materializing a padded input tensor. The kernel accumulates FP32 C into D
+directly. For an empty expert, it preserves in-place C or copies the separate
+C slice into D.
+
+```python
+ends = counts.cumsum(0, dtype=torch.int32)
+deep_gemm.k_grouped_bf16_gemm_tn_contiguous(
+    dy, x, main_grad, None, ends, main_grad,
+    use_psum_layout=True, use_compact_k=True,
+)
+```
+
 #### Fused MoE (with implicit permute)
 
 Unlike the standalone grouped GEMM layouts above (which expect tokens to already be routed and grouped per expert), the fused MoE path takes raw MoE routing results (`topk_ids`) and fuses the token permutation, per-expert block alignment, and grouped GEMM into a single flow. The "with implicit permute" naming distinguishes it from a plain grouped MoE GEMM: the permutation from token order to expert-grouped order is computed and applied inside these kernels, so no separate gather/scatter step is required.

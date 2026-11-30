@@ -10,9 +10,12 @@ template <GemmType kGemmType,
           uint32_t BLOCK_M_, uint32_t BLOCK_N_,
           uint32_t kNumGroups_,
           uint32_t kNumNBlocks = math::ceil_div(SHAPE_N_, BLOCK_N_),
-          uint32_t kNum1DBlocksPerGroup = 2>
+          uint32_t kNum1DBlocksPerGroup = 2,
+          bool kCompactK = false, bool kSeparateC = false>
 struct KGroupedScheduler {
     static_assert(is_k_grouped_contiguous(kGemmType), "KGroupedScheduler requires a K-grouped GEMM type");
+    static_assert(!kCompactK || kGemmType == GemmType::KGroupedContiguousWithPsumLayout,
+                  "Compact K grouping requires prefix-sum layout");
 
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
     static constexpr uint32_t BLOCK_M = BLOCK_M_;
@@ -50,16 +53,23 @@ struct KGroupedScheduler {
         if (group_loaded && curr_group_idx == group_idx) {
             return;
         }
-        while (!group_loaded || curr_group_idx < group_idx) {
-            if (group_loaded) {
-                current_k_start += current_shape_k;
-                ++curr_group_idx;
-            }
-            // The caller guarantees valid group bounds and per-group host/device agreement.
-            const uint32_t entry = grouped_layout[curr_group_idx];
-            current_shape_k = kGemmType == GemmType::KGroupedContiguousWithPsumLayout
-                ? entry - current_k_start : entry;
+        if constexpr (kCompactK) {
+            current_k_start = group_idx == 0 ? 0 : static_cast<uint32_t>(grouped_layout[group_idx - 1]);
+            current_shape_k = static_cast<uint32_t>(grouped_layout[group_idx]) - current_k_start;
+            curr_group_idx = group_idx;
             group_loaded = true;
+        } else {
+            while (!group_loaded || curr_group_idx < group_idx) {
+                if (group_loaded) {
+                    current_k_start += current_shape_k;
+                    ++curr_group_idx;
+                }
+                // The caller guarantees valid group bounds and per-group host/device agreement.
+                const uint32_t entry = grouped_layout[curr_group_idx];
+                current_shape_k = kGemmType == GemmType::KGroupedContiguousWithPsumLayout
+                    ? entry - current_k_start : entry;
+                group_loaded = true;
+            }
         }
     }
 
@@ -73,8 +83,8 @@ struct KGroupedScheduler {
 
             group_idx = next_block_idx / blocks_per_group;
             load_group_bounds(group_idx);
-            // beta=1: empty groups keep the existing output and have no work.
-            if (current_shape_k == 0) {
+            // Empty groups need an epilogue only when C and D are separate.
+            if (!kSeparateC && current_shape_k == 0) {
                 continue;
             }
 

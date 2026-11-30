@@ -39,6 +39,9 @@ DeepGEMM-for-sail maintains its release identifiers independently of the upstrea
   effective groups, and supports `ks_cpu=None` or `[]` with
   `use_psum_layout=True` to derive group lengths from device end offsets
   without D2H synchronization.
+  With `use_compact_k=True`, device end offsets describe unpadded BF16
+  token rows, removing the per-expert padding and repacking step for
+  FP32 weight-gradient accumulation.
 
 - **DeepSeek V4 normal Mega-mHC**: `mega_mhc` supports hidden sizes 4096 and
   7168 on Zhenwu M890 and 810E when both pre-mix arguments are `None`.

@@ -1690,21 +1690,25 @@ def test_k_grouped_gemm_contiguous(args) -> None:
         raise ValueError("groups, m, n and k must be integers")
     if groups <= 0 or min(m, n, sum_k) < 0 or max(groups, m, n, sum_k) > 2**31 - 1:
         raise ValueError("Invalid K-grouped dimensions")
+    use_compact_k = args.get("use_compact_k", 0)
+    if use_compact_k not in (0, 1):
+        raise ValueError("use_compact_k must be 0 or 1")
+    k_alignment = 1 if use_compact_k else 128
     distribution = args.get("distribution", "uniform")
     if args.get("ks_cpu") == "None" and not isinstance(distribution, list):
         raise ValueError("Cannot replay device-only K without explicit distribution and matching k")
     if isinstance(distribution, list):
         ks = distribution
     elif distribution == "uniform":
-        if sum_k % 128:
-            raise ValueError("k is the total physical K and must be aligned to 128")
-        quotient, remainder = divmod(sum_k // 128, groups)
-        ks = [128 * (quotient + (i < remainder)) for i in range(groups)]
+        if sum_k % k_alignment:
+            raise ValueError(f"k is the total physical K and must be aligned to {k_alignment}")
+        quotient, remainder = divmod(sum_k // k_alignment, groups)
+        ks = [k_alignment * (quotient + (i < remainder)) for i in range(groups)]
     else:
         raise ValueError("Use distribution:[K0,K1,...] or distribution:uniform")
-    if (len(ks) != groups or any(type(k) is not int or k < 0 or k % 128 for k in ks)
+    if (len(ks) != groups or any(type(k) is not int or k < 0 or k % k_alignment for k in ks)
             or sum(ks) != sum_k):
-        raise ValueError("distribution must contain groups aligned K lengths summing to k")
+        raise ValueError(f"distribution must contain groups K lengths aligned to {k_alignment} and summing to k")
     logical_ks = args.get("logical_ks", ks)
     if (not isinstance(logical_ks, list) or len(logical_ks) != groups
             or any(type(k) is not int or not 0 <= k <= physical
@@ -1722,6 +1726,12 @@ def test_k_grouped_gemm_contiguous(args) -> None:
     if use_psum_layout not in (0, 1):
         raise ValueError("use_psum_layout must be 0 or 1")
     host_ks_options = (ks, None, []) if use_psum_layout else (ks,)
+    call_options = {"use_psum_layout": bool(use_psum_layout)}
+    if use_compact_k:
+        if not use_psum_layout:
+            raise ValueError("compact K requires use_psum_layout:1")
+        host_ks_options = (None, [])
+        call_options["use_compact_k"] = True
     torch.manual_seed(args.get("seed", 0))
     a = torch.randn((a_capacity, m), device="cuda", dtype=torch.bfloat16)
     b = torch.randn((b_capacity, n), device="cuda", dtype=torch.bfloat16)
@@ -1737,15 +1747,29 @@ def test_k_grouped_gemm_contiguous(args) -> None:
     if use_psum_layout:
         layout = layout.cumsum(0, dtype=torch.int32)
     out = initial.clone()
+    compare_padded = bool(use_compact_k and sum_k and _acc_check)
+    if compare_padded:
+        padded_ks = [round_up(k, 128) for k in ks]
+        padded_rows = sum(padded_ks)
+        padded_a = a.new_zeros((padded_rows, m))
+        padded_b = b.new_zeros((padded_rows, n))
+        compact_begin = padded_begin = 0
+        for k, padded_k in zip(ks, padded_ks):
+            padded_a[padded_begin:padded_begin + k].copy_(a[compact_begin:compact_begin + k])
+            padded_b[padded_begin:padded_begin + k].copy_(b[compact_begin:compact_begin + k])
+            compact_begin += k
+            padded_begin += padded_k
+        padded_layout = layout.new_tensor(padded_ks).cumsum(0, dtype=torch.int32)
+        padded_out = torch.empty_like(out)
 
     # Correctness and timing exercise the same call; only the C tensor changes.
     def test_func():
-        deep_gemm.k_grouped_bf16_gemm_tn_contiguous(
-            a, b, out, host_ks, layout, c, use_psum_layout=bool(use_psum_layout))
+        deep_gemm.k_grouped_bf16_gemm_tn_contiguous(a, b, out, host_ks, layout, c, **call_options)
 
     print(f"Testing KGroupedContiguous,groups:{groups},m:{m},n:{n},k:{sum_k},"
           f"distribution:{ks},a_capacity:{a_capacity},b_capacity:{b_capacity},"
           f"use_psum_layout:{use_psum_layout}"
+          + (",use_compact_k:1" if use_compact_k else "")
           + (",separate_c:1" if separate_c else ""))
     ref_device = "cpu" if get_ref_backend() == "host" else "cuda"
     expected = initial.to(ref_device).clone() if _acc_check else None
@@ -1757,6 +1781,8 @@ def test_k_grouped_gemm_contiguous(args) -> None:
         torch.backends.cuda.matmul.allow_tf32 = False
         for host_ks in host_ks_options:
             out.copy_(initial)
+            if compare_padded:
+                padded_out.copy_(initial)
             if _acc_check:
                 expected.copy_(initial.to(ref_device))
             print(f"ks_cpu={host_ks}")
@@ -1767,6 +1793,12 @@ def test_k_grouped_gemm_contiguous(args) -> None:
                     out.fill_(float("nan"))
                 test_func()
                 if _acc_check:
+                    if compare_padded:
+                        deep_gemm.k_grouped_bf16_gemm_tn_contiguous(
+                            padded_a, padded_b, padded_out, None, padded_layout,
+                            c if separate_c else padded_out, use_psum_layout=True)
+                        assert torch.equal(out.view(torch.int32), padded_out.view(torch.int32)), (
+                            "compact K output differs bitwise from the padded device-prefix result")
                     begin = 0
                     for group, k in enumerate(ks):
                         if k:
@@ -1781,13 +1813,15 @@ def test_k_grouped_gemm_contiguous(args) -> None:
                         assert torch.equal(c.view(torch.int32), snapshot.view(torch.int32)), "input C modified"
     finally:
         torch.backends.cuda.matmul.allow_tf32 = saved_tf32
+    if compare_padded:
+        del padded_a, padded_b, padded_out, padded_layout
     if _acc_check:
         print(f"Passed with acc_check: calls={repeats}, max_diff={max(differences):.10g}\n")
     else:
         print("Passed without acc_check\n")
     if get_benchmark():
         del expected
-        host_ks = ks
+        host_ks = host_ks_options[0]
         c = initial if separate_c else out
         # Requirement protocol: 5 warmups, 20 event timings, 3 rounds, beta=1.
         import hashlib

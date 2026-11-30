@@ -41,6 +41,8 @@ struct KGroupedGemmArgs {
     const void* b_ptr;
     void* c_ptr;
     const int32_t* grouped_layout;
+    const void* source_c_ptr;
+    int32_t k_capacity;
 };
 
 inline constexpr const char* GemmTypeS[] = {

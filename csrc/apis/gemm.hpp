@@ -21,6 +21,7 @@
 #include "../jit_kernels/impls/m_grouped_fp4_gemm.hpp"
 #include "../jit_kernels/impls/fused_moe_gemm.hpp"
 #include "../jit_kernels/impls/k_grouped_bf16_gemm.hpp"
+#include "../jit_kernels/impls/k_grouped_bf16_zero.hpp"
 #include "../jit_kernels/impls/moe_align.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a16_gemm.hpp"
 #include "../jit_kernels/impls/m_grouped_w4a8_gemm.hpp"
@@ -975,7 +976,8 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
                                               const std::optional<torch::Tensor>& c,
                                               const std::string& compiled_dims,
                                               const bool& use_psum_layout,
-                                              const std::shared_ptr<EpilogueClass>& epilogue_class) {
+                                              const std::shared_ptr<EpilogueClass>& epilogue_class,
+                                              const bool& use_compact_k) {
     // Validate before reading dimensions or allowing early_return to write d.
     DG_HOST_ASSERT(a.is_cuda() and a.dim() == 2);
     DG_HOST_ASSERT(b.is_cuda() and b.dim() == 2);
@@ -993,8 +995,17 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
     const auto [sum_k_a, m_] = get_shape<2>(a);
     const auto [sum_k_b, n_] = get_shape<2>(b);
     const int k_capacity = std::min(sum_k_a, sum_k_b);
+    if (use_compact_k) {
+        TORCH_CHECK(use_psum_layout && (!ks_cpu.has_value() || ks_cpu->empty()),
+                    "compact K requires device-only prefix sums (ks_cpu=None or [])");
+        TORCH_CHECK(m > 0 && n > 0 && m % 8 == 0 && n % 8 == 0,
+                    "compact K requires positive M and N divisible by 8");
+        TORCH_CHECK((reinterpret_cast<uintptr_t>(a.data_ptr()) |
+                     reinterpret_cast<uintptr_t>(b.data_ptr())) % 128 == 0,
+                    "compact K requires 128-byte-aligned operands");
+    }
     const int sum_k = check_k_grouped_args(ks_cpu, grouped_layout, num_groups,
-                                           use_psum_layout, 128, k_capacity);
+                                           use_psum_layout, use_compact_k ? 1 : 128, k_capacity);
     DG_HOST_ASSERT(m == m_ and n == n_);
     DG_HOST_ASSERT(sum_k >= 0 and sum_k <= sum_k_a and sum_k <= sum_k_b);
     DG_HOST_ASSERT(not c.has_value() or c->sizes() == d.sizes());
@@ -1010,6 +1021,7 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
     DG_HOST_ASSERT(d.scalar_type() == torch::kFloat);
 
     // Dispatch implementation
+    const c10::DeviceGuard guard(a.device());
     if (get_ppu_arch() == AC_PPU0015) {
         // Reject unsupported options before early_return can copy or zero d.
         DG_HOST_ASSERT(c.has_value());
@@ -1018,10 +1030,34 @@ static void k_grouped_bf16_gemm_tn_contiguous(const torch::Tensor& a,
         DG_HOST_ASSERT(compiled_dims == "mn" and "This implementation specializes both M and N");
         DG_HOST_ASSERT(c->scalar_type() == torch::kFloat);
 
-        if (early_return(m, n, sum_k, d, c))
+        if (use_compact_k) {
+            TORCH_CHECK(!d.is_neg(), "compact K output must not be a lazy negative view");
+            const auto dst = reinterpret_cast<uintptr_t>(d.data_ptr());
+            const auto overlaps_output = [&](const torch::Tensor& input) {
+                if (input.numel() == 0) return false;
+                const auto src = reinterpret_cast<uintptr_t>(input.data_ptr());
+                return dst < src ? src - dst < d.nbytes() : dst - src < input.nbytes();
+            };
+            TORCH_CHECK(!overlaps_output(a) && !overlaps_output(b) && !overlaps_output(grouped_layout),
+                        "compact K output must be disjoint from A, B and the prefix sums");
+            TORCH_CHECK(d.data_ptr() == c->data_ptr() || !overlaps_output(*c),
+                        "compact K C and D must be disjoint or exactly aliased");
+            if (k_capacity == 0) {
+                const auto layout = grouped_layout.is_neg() ? grouped_layout.resolve_neg() : grouped_layout;
+                const auto source = c->is_neg() ? c->resolve_neg() : *c;
+                launch_k_grouped_bf16_zero(layout, source, d);
+                return;
+            }
+            if (a.is_neg() || b.is_neg() || c->is_neg() || grouped_layout.is_neg()) {
+                k_grouped_bf16_gemm_tn_contiguous_impl(a.resolve_neg(), b.resolve_neg(),
+                    c->resolve_neg(), d, m, n, sum_k, ks_cpu, grouped_layout.resolve_neg(), true, true);
+                return;
+            }
+        } else if (early_return(m, n, sum_k, d, c)) {
             return;
+        }
         k_grouped_bf16_gemm_tn_contiguous_impl(a, b, c, d, m, n, sum_k, ks_cpu, grouped_layout,
-                                               use_psum_layout);
+                                               use_psum_layout, use_compact_k);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }
@@ -2117,7 +2153,9 @@ static void register_apis(pybind11::module_& m) {
     m.def("k_grouped_bf16_gemm_tn_contiguous", &k_grouped_bf16_gemm_tn_contiguous,
           py::arg("a"), py::arg("b"), py::arg("d"), py::arg("ks_cpu"), py::arg("grouped_layout"),
           py::arg("c") = std::nullopt, py::arg("compiled_dims") = "mn", py::arg("use_psum_layout") = false,
-          py::arg("epilogue") = nullptr);
+          py::arg("epilogue") = nullptr, py::arg("use_compact_k") = false,
+          "Accumulate K-grouped BF16 inputs into FP32 D. Compact K accepts unpadded input rows "
+          "with device-only int32 exclusive group end offsets.");
     m.def("m_grouped_bf16_gemm_nt_contiguous", &m_grouped_bf16_gemm_nt_contiguous, py::arg("lhs"),
           py::arg("rhs"), py::arg("out"), py::arg("m_indices"), py::arg("compiled_dims") = "nk",
           py::arg("use_psum_layout") = false, py::arg("ensure_zero_padding") = true,

@@ -326,6 +326,13 @@ KGroupedContiguous,data_type:bf16,groups:3,m:136,n:72,k:0,distribution:[0,0,0],a
 KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:384,distribution:[128,0,256],a_capacity:512,b_capacity:640,use_psum_layout:1
 KGroupedContiguous,data_type:bf16,groups:3,m:256,n:256,k:384,distribution:[128,0,256],a_capacity:512,b_capacity:640,use_psum_layout:1
 
+# Compact device prefixes use unpadded lengths and ignore NaN spare rows.
+KGroupedContiguous,data_type:bf16,groups:6,m:136,n:72,k:338,distribution:[0,1,65,0,257,15],a_capacity:383,b_capacity:447,use_psum_layout:1,use_compact_k:1,separate_c:1
+KGroupedContiguous,data_type:bf16,groups:5,m:128,n:128,k:271,distribution:[17,0,63,191,0],a_capacity:318,b_capacity:384,use_psum_layout:1,use_compact_k:1
+# Zero-capacity compact paths validate both aliased and independent C/D.
+KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:0,distribution:[0,0,0],use_psum_layout:1,use_compact_k:1
+KGroupedContiguous,data_type:bf16,groups:3,m:128,n:128,k:0,distribution:[0,0,0],use_psum_layout:1,use_compact_k:1,separate_c:1
+
 # ============ GroupedFused ============
 
 # --- GroupedFused / bf16 ---
