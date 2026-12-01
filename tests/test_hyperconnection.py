@@ -48,6 +48,22 @@ def test_hc_prenorm_gemm() -> None:
     print()
 
 
+@test_filter(lambda: get_arch_major() == 10)
+def test_hc_prenorm_gemm_wide_n() -> None:
+    m, k = 65, 192
+    for a_dtype, n, num_splits in product((torch.bfloat16, torch.float), (40, 64, 128), (None, 2)):
+        a = torch.randint(-4, 4, (m, k), device='cuda').to(a_dtype)
+        b = torch.randint(-4, 4, (n, k), device='cuda').float()
+        d = torch.empty((num_splits or 1, m, n), dtype=torch.float, device='cuda')
+        s = torch.empty((num_splits or 1, m), dtype=torch.float, device='cuda')
+        deep_gemm.tf32_hc_prenorm_gemm(a, b, d[0] if num_splits is None else d,
+                                      s[0] if num_splits is None else s, num_splits=num_splits)
+
+        # Split the three K tiles into partitions of two tiles and one tile.
+        split_sizes = (k,) if num_splits is None else (128, 64)
+        for i, (a_part, b_part) in enumerate(zip(a.float().split(split_sizes, dim=-1), b.split(split_sizes, dim=-1))):
+            torch.testing.assert_close(d[i], a_part @ b_part.T, rtol=0, atol=0)
+            torch.testing.assert_close(s[i], a_part.square().sum(-1), rtol=0, atol=0)
 
 
 if __name__ == '__main__':
@@ -58,3 +74,4 @@ if __name__ == '__main__':
     print(f' > {deep_gemm.__path__}\n')
 
     test_hc_prenorm_gemm()
+    test_hc_prenorm_gemm_wide_n()

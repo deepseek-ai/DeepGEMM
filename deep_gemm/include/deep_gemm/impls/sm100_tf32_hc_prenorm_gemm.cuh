@@ -54,10 +54,11 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
     constexpr uint32_t kNumCastStages = 2;
     constexpr uint32_t kSwizzleAMode = cute::min(BLOCK_K * sizeof(a_dtype_t), 128);
     constexpr uint32_t kSwizzleBMode = cute::min(BLOCK_K * sizeof(float), 128);
+    constexpr uint32_t BLOCK_SWIZZLED_N = kSwizzleCDMode / sizeof(float);
     constexpr auto kMajorA = cute::UMMA::Major::K;
     constexpr auto kMajorB = cute::UMMA::Major::K;
     DG_STATIC_ASSERT(kNumCastStages <= kNumStages, "Invalid cast stages");
-    DG_STATIC_ASSERT(kSwizzleCDMode / sizeof(float) == BLOCK_N, "Invalid block N");
+    DG_STATIC_ASSERT(BLOCK_SWIZZLED_N > 0 and BLOCK_N % BLOCK_SWIZZLED_N == 0, "Invalid block N");
     DG_STATIC_ASSERT(kNumMMAThreads == 128, "Invalid MMA threads");
     DG_STATIC_ASSERT(cute::is_same_v<a_dtype_t, float> or cute::is_same_v<a_dtype_t, nv_bfloat16>, "Invalid data type");
 
@@ -69,7 +70,8 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
     extern __shared__ __align__(1024) uint8_t smem_buffer[];
 
     // Share memory sizes
-    constexpr uint32_t SMEM_CD_SIZE = BLOCK_M * kSwizzleCDMode;
+    constexpr uint32_t SMEM_CD_ATOM_SIZE = BLOCK_M * kSwizzleCDMode;
+    constexpr uint32_t SMEM_CD_SIZE = BLOCK_M * BLOCK_N * sizeof(float);
     constexpr uint32_t SMEM_A_SIZE_PER_STAGE = BLOCK_M * BLOCK_K * sizeof(a_dtype_t);
     constexpr uint32_t SMEM_B_SIZE_PER_STAGE = BLOCK_N * BLOCK_K * sizeof(float);
     DG_STATIC_ASSERT(SMEM_CD_SIZE % 1024 == 0, "Shared memory of A/B must be aligned to 1024 bytes");
@@ -86,7 +88,7 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
 
     // Data on shared memory (layout as ordered below)
     // Fill D/A/B pointers
-    auto smem_cd = reinterpret_cast<float*>(smem_buffer);
+    auto smem_cd = smem_buffer;
     auto smem_a = utils::PatternVisitor([&](const uint32_t& i) {
         return reinterpret_cast<a_dtype_t*>(smem_buffer + (SMEM_CD_SIZE + i * SMEM_A_SIZE_PER_STAGE));
     });
@@ -220,8 +222,8 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
         // TMA checks
         constexpr uint32_t kNumBankGroupBytes = 16;
         constexpr uint32_t kNumElemsPerBankGroup = kNumBankGroupBytes / sizeof(float);
-        DG_STATIC_ASSERT(kSwizzleCDMode > 0, "TMA D must be swizzled");
-        DG_STATIC_ASSERT(BLOCK_N % kNumElemsPerBankGroup == 0, "Invalid swizzling");
+        constexpr uint32_t kNumBankGroupsPerAtom = BLOCK_SWIZZLED_N / kNumElemsPerBankGroup;
+        DG_STATIC_ASSERT(BLOCK_SWIZZLED_N % kNumElemsPerBankGroup == 0, "Invalid swizzling");
 
         // Only support layout F (M = 64) and D (M = 128)
         DG_STATIC_ASSERT(BLOCK_M == 64 or BLOCK_M == 128, "Invalid block M");
@@ -233,14 +235,14 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
         // Load from tensor memory into registers, and write shared memory with STSM
         DG_STATIC_ASSERT(kNumMMAThreads == 128, "Epilogue threads not enough");
 
-        // Store into shared memory
+        // Store each swizzled N atom into its own contiguous shared-memory region.
         #pragma unroll
         for (uint32_t i = 0; i < BLOCK_N / kNumElemsPerBankGroup; ++ i) {
             // Source and destination memory address
             uint32_t tmem_addr = BLOCK_K * kNumCastStages + i * kNumElemsPerBankGroup;
-            auto smem_ptr = reinterpret_cast<uint8_t*>(smem_cd) +                   // Base pointer
-                            warp_idx * BLOCK_M / 4 * kSwizzleCDMode +               // Warp offset
-                            get_swizzled_smem_offset<kSwizzleCDMode>(i, lane_idx);  // In-atom offset
+            auto smem_ptr = smem_cd + i / kNumBankGroupsPerAtom * SMEM_CD_ATOM_SIZE +
+                            warp_idx * BLOCK_M / 4 * kSwizzleCDMode +
+                            get_swizzled_smem_offset<kSwizzleCDMode>(i % kNumBankGroupsPerAtom, lane_idx);
 
             // Load from tensor memory, store into shared memory
             uint32_t values[kNumElemsPerBankGroup];
@@ -258,10 +260,16 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
         cute::tma_store_fence();
         cutlass::arch::NamedBarrier::sync(kNumMMAThreads, 0);
         if (warp_idx == 0 and cute::elect_one_sync()) {
-            if constexpr (kNumSplits == 1) {
-                cute::SM90_TMA_STORE_2D::copy(&tensor_map_d, smem_cd, 0, m_block_idx * BLOCK_M);
-            } else {
-                cute::SM90_TMA_STORE_3D::copy(&tensor_map_d, smem_cd, 0, m_block_idx * BLOCK_M, k_split_idx);
+            // Both tensor-map builders set the N box to one swizzle atom (BLOCK_SWIZZLED_N columns).
+            #pragma unroll
+            for (uint32_t i = 0; i < BLOCK_N / BLOCK_SWIZZLED_N; ++ i) {
+                const auto smem_ptr = smem_cd + i * SMEM_CD_ATOM_SIZE;
+                const auto n_idx = i * BLOCK_SWIZZLED_N;
+                if constexpr (kNumSplits == 1) {
+                    cute::SM90_TMA_STORE_2D::copy(&tensor_map_d, smem_ptr, n_idx, m_block_idx * BLOCK_M);
+                } else {
+                    cute::SM90_TMA_STORE_3D::copy(&tensor_map_d, smem_ptr, n_idx, m_block_idx * BLOCK_M, k_split_idx);
+                }
             }
             cute::tma_store_arrive();
         }
