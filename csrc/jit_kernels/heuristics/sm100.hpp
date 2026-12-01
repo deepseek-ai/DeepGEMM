@@ -40,7 +40,16 @@ struct SM100ArchSpec {
             const auto block_m = heuristics_runtime->get_mk_alignment_for_contiguous_layout();
             const auto cluster_m = 1;
             const auto cluster_n = ceil_div(desc.n, block_n) % 2 == 0 and desc.num_sms % 2 == 0 ? 2 : 1;
-            const auto layout = Layout{swap_ab, block_m, block_n, block_k, cluster_m, cluster_n};
+            // With swap-AB every masked tile runs `block_m` rows of MMA, mostly padding when few tokens are expected,
+            // so small masked FP8/FP4 GEMMs use 128 instead. 128 must divide the alignment, so that any per-group M
+            // aligned to `get_mk_alignment_for_contiguous_layout()` stays aligned to the smaller tile
+            const bool use_small_masked_block_m = desc.gemm_type == GemmType::MGroupedMasked and
+                                                  desc.get_mma_kind() != MmaKind::BF16 and
+                                                  desc.get_expected_m() <= 128 and
+                                                  block_m > 128 and block_m % 128 == 0;
+            const auto selected_block_m = use_small_masked_block_m ? 128 : block_m;
+            DG_HOST_ASSERT(block_m % selected_block_m == 0);
+            const auto layout = Layout{swap_ab, selected_block_m, block_n, block_k, cluster_m, cluster_n};
             std::vector<Layout> candidates = {layout};
             return candidates;
         }

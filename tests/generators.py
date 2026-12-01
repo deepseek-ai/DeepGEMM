@@ -446,7 +446,8 @@ def masked_valid_mask_to_psum(masked_m: torch.Tensor, psum_m: torch.Tensor) -> t
 def generate_m_grouped_masked(num_groups: int, max_m: int, expected_m_per_group: int, n: int, k: int,
                               use_ue8m0: bool = False, use_bf16: bool = False,
                               use_psum_layout: bool = False,
-                              quant_config: Optional[QuantConfig] = None):
+                              quant_config: Optional[QuantConfig] = None,
+                              masked_m_list: Optional[List[int]] = None):
     a = torch.randn((num_groups, max_m, k), device='cuda', dtype=torch.bfloat16)
     b = torch.randn((num_groups, n, k), device='cuda', dtype=torch.bfloat16)
     d = torch.empty((num_groups, max_m, n), device='cuda', dtype=torch.bfloat16)
@@ -455,7 +456,7 @@ def generate_m_grouped_masked(num_groups: int, max_m: int, expected_m_per_group:
     masked_m = torch.empty((num_groups, ), device='cuda', dtype=torch.int)
     psum_m = torch.empty((num_groups, ), device='cuda', dtype=torch.int)
     for j in range(num_groups):
-        masked_m[j] = int(expected_m_per_group * random.uniform(0.7, 1.3))
+        masked_m[j] = masked_m_list[j] if masked_m_list is not None else int(expected_m_per_group * random.uniform(0.7, 1.3))
         psum_m[j] = (0 if j == 0 else align(psum_m[j - 1], get_mk_alignment_for_contiguous_layout())) + masked_m[j]
     assert masked_m.amax().item() <= max_m
     valid_mask = torch.arange(max_m, device='cuda')[None, :] < masked_m[:, None]

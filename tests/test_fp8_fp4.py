@@ -271,6 +271,51 @@ def test_m_grouped_gemm_masked() -> None:
     print()
 
 
+def test_m_grouped_gemm_masked_small_m_block_m() -> None:
+    print('Testing m-grouped masked GEMM BLOCK_M selection boundary:')
+    if get_arch_major() != 10:
+        print(' > Skipped (SM100 only)\n')
+        return
+
+    # SM100 masked FP8/FP4 GEMMs use BLOCK_M = 128 for `expected_m <= 128` when the M/K alignment is a larger multiple
+    # of 128. Within the valid rows, BLOCK_M only changes how tokens are tiled, so results must be bitwise equal to
+    # the BLOCK_M = 128 kernel on both sides of the boundary
+    n, k = 4096, 2048
+    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    for quant_config in QuantConfig.get_list_from_dtype(torch.float8_e4m3fn):
+        recipe, recipe_a, recipe_b = quant_config.get_recipes()
+        for num_groups in (4, 8):
+            for expected_m in (1, 64, 127, 128, 129, 255, 256):
+                for max_m in (256, 512):
+                    # Imbalanced: empty, single-row, expected, 2x expected and full groups
+                    pattern = [0, 1, expected_m, min(2 * expected_m, max_m), max_m]
+                    masked_m_list = [pattern[(i * 3 + expected_m) % len(pattern)] for i in range(num_groups)]
+                    a, b, masked_m, _, ref_d, valid_mask = generate_m_grouped_masked(
+                        num_groups, max_m, expected_m, n, k, use_ue8m0=True, quant_config=quant_config,
+                        masked_m_list=masked_m_list)
+                    case = (f'{quant_config.gran_k_a=}, {quant_config.gran_k_b=}, {num_groups=}, {expected_m=}, '
+                            f'{max_m=}, {masked_m_list=}')
+
+                    outputs = {}
+                    for alignment in (128, 256):
+                        deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+                        d = torch.empty((num_groups, max_m, n), device='cuda', dtype=torch.bfloat16)
+                        deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(a, b, d, masked_m, expected_m,
+                                                                   recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b)
+                        for _ in range(3):
+                            d_ = torch.empty_like(d)
+                            deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(a, b, d_, masked_m, expected_m,
+                                                                       recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b)
+                            assert_check(torch.equal(d[valid_mask], d_[valid_mask]), f'{case}, {alignment=}: non-deterministic')
+                        outputs[alignment] = d[valid_mask]
+                    if valid_mask.any():
+                        diff = calc_diff(outputs[256], ref_d[valid_mask])
+                        assert_check(diff < quant_config.max_diff(), f'{case}: {diff=:.5f}')
+                    assert_check(torch.equal(outputs[128], outputs[256]), f'{case}: BLOCK_M 128/256 results differ')
+    deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+    print(' > Passed\n')
+
+
 def test_k_grouped_gemm_contiguous() -> None:
     print('Testing k-grouped GEMM:')
 
@@ -447,4 +492,5 @@ if __name__ == '__main__':
     test_gemm()
     test_m_grouped_gemm_contiguous()
     test_m_grouped_gemm_masked()
+    test_m_grouped_gemm_masked_small_m_block_m()
     test_k_grouped_gemm_contiguous()
