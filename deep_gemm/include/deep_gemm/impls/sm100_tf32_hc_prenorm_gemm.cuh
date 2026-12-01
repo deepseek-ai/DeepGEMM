@@ -260,6 +260,7 @@ sm100_tf32_hc_prenorm_gemm_impl(const uint32_t shape_m,
         cute::tma_store_fence();
         cutlass::arch::NamedBarrier::sync(kNumMMAThreads, 0);
         if (warp_idx == 0 and cute::elect_one_sync()) {
+            // Both tensor-map builders set the N box to one swizzle atom (BLOCK_SWIZZLED_N columns).
             #pragma unroll
             for (uint32_t i = 0; i < BLOCK_N / BLOCK_SWIZZLED_N; ++ i) {
                 const auto smem_ptr = smem_cd + i * SMEM_CD_ATOM_SIZE;

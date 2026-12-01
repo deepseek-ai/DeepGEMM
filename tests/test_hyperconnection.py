@@ -51,7 +51,7 @@ def test_hc_prenorm_gemm() -> None:
 @test_filter(lambda: get_arch_major() == 10)
 def test_hc_prenorm_gemm_wide_n() -> None:
     m, k = 65, 192
-    for a_dtype, n, num_splits in product((torch.bfloat16, torch.float), (40, 128), (None, 2)):
+    for a_dtype, n, num_splits in product((torch.bfloat16, torch.float), (40, 64, 128), (None, 2)):
         a = torch.randint(-4, 4, (m, k), device='cuda').to(a_dtype)
         b = torch.randint(-4, 4, (n, k), device='cuda').float()
         d = torch.empty((num_splits or 1, m, n), dtype=torch.float, device='cuda')
