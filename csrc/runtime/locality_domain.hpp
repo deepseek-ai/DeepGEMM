@@ -1,6 +1,8 @@
 #pragma once
 
 #include <map>
+#include <mutex>
+#include <shared_mutex>
 
 #include <cuda.h>
 #include <c10/cuda/CUDAFunctions.h>
@@ -21,6 +23,7 @@ class LocalityDomainAllocator {
         CUmemGenericAllocationHandle handle;
     };
 
+    mutable std::shared_mutex mutex;
     std::map<CUdeviceptr, size_t> reservations;
     std::map<CUdeviceptr, Mapping> mappings;
 
@@ -65,6 +68,7 @@ public:
     void* reserve(const size_t& num_bytes) {
         CUdeviceptr address = 0;
         DJ_CUDA_DRIVER_CHECK(deep_jit::cuda::driver::lazy_cuMemAddressReserve(&address, num_bytes, get_granularity(), 0, 0));
+        const std::unique_lock lock(mutex);
         reservations.emplace(address, num_bytes);
         return reinterpret_cast<void*>(address);
     }
@@ -77,11 +81,13 @@ public:
         access.location = get_device_location();
         access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         DJ_CUDA_DRIVER_CHECK(deep_jit::cuda::driver::lazy_cuMemSetAccess(address, num_bytes, &access, 1));
+        const std::unique_lock lock(mutex);
         mappings.emplace(address, Mapping(num_bytes, domain_idx, handle));
     }
 
     void release(void* ptr) {
         const auto address = reinterpret_cast<CUdeviceptr>(ptr);
+        const std::unique_lock lock(mutex);
         const auto num_bytes = reservations.at(address);
         reservations.erase(address);
         try {
@@ -97,6 +103,7 @@ public:
 
     int get_locality_domain(const void* ptr, const size_t& num_bytes) const {
         const auto address = reinterpret_cast<CUdeviceptr>(ptr);
+        const std::shared_lock lock(mutex);
         const auto it = mappings.upper_bound(address);
         if (it == mappings.begin())
             return -1;

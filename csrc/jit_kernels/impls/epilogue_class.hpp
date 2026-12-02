@@ -2,7 +2,9 @@
 
 #include <format>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 
@@ -75,13 +77,18 @@ class FP8CastWithClampEpilogue final: public EpilogueClass {
 
     static uint32_t* get_clamp_count_ready() {
         const auto stream = c10::cuda::getCurrentCUDAStream();
+        static std::shared_mutex mutex;
         static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> ready_by_stream;
-        auto& ready = ready_by_stream[stream];
-        if (not ready.defined()) {
-            // Initialize each stream once, before graph capture.
-            DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
-            ready = torch::zeros({2}, torch::TensorOptions().device(stream.device()).dtype(torch::kUInt32));
+        {
+            const std::shared_lock lock(mutex);
+            if (const auto iterator = ready_by_stream.find(stream); iterator != ready_by_stream.end())
+                return static_cast<uint32_t*>(iterator->second.data_ptr());
         }
+        // Initialize each stream once, before graph capture.
+        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
+        auto created = torch::zeros({2}, torch::TensorOptions().device(stream.device()).dtype(torch::kUInt32));
+        const std::unique_lock lock(mutex);
+        auto& ready = ready_by_stream.try_emplace(stream, std::move(created)).first->second;
         return static_cast<uint32_t*>(ready.data_ptr());
     }
 
