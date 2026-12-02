@@ -131,6 +131,16 @@ buffer.topk_weights[:num_tokens].copy_(topk_weights)
 deep_gemm.fp8_fp4_mega_moe_inference(y, l1, l2, buffer)
 ```
 
+With uneven EP input counts, an empty input rank may still receive expert work.
+The optional `num_tokens_for_block_m` argument to both inference functions lets
+the caller select tiles using a global workload estimate instead of `y.size(0)`.
+For example, if the scheduler already knows the input counts on the CPU, pass
+`(sum(token_counts) + group.size() - 1) // group.size()` on every rank. The default
+is the local input count; the hint must not exceed the buffer's per-rank capacity.
+It changes neither dispatch lengths nor buffer capacity and adds no collective.
+For FP8 shared experts, prepare the shared input scale layout with
+`get_block_m_for_mega_moe_inference`, passing the hint as its token-count argument.
+
 #### Utilities
 
 The library provides some utility functions besides the above kernels:

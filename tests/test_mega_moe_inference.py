@@ -1,6 +1,8 @@
 import argparse
+import json
 import os
 import random
+import statistics
 import sys
 import torch
 import torch.distributed as dist
@@ -134,6 +136,10 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_max_tokens_per_rank = args.num_max_tokens_per_rank
     num_tokens = max(0, args.num_max_tokens_per_rank - random.randint(0, args.num_max_removed_tokens)) \
         if args.num_tokens == 0 else args.num_tokens
+    if args.num_tokens_per_rank is not None:
+        assert len(args.num_tokens_per_rank) == num_ranks
+        assert all(0 <= n <= num_max_tokens_per_rank for n in args.num_tokens_per_rank)
+        num_tokens = args.num_tokens_per_rank[rank_idx]
     num_shared_experts = args.num_shared_experts
     num_experts, num_topk = args.num_experts, args.num_topk
     num_experts_per_rank = num_experts // num_ranks
@@ -210,13 +216,17 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         if not is_bf16xbf16:
             # FP8 path: cast inputs and weights with per-32 UE8M0 SF
             assert hidden % 128 == 0 and intermediate_hidden % 128 == 0 and shared_intermediate_hidden % 128 == 0
-            block_m = deep_gemm.get_block_m_for_mega_moe_inference(
-                num_ranks, num_experts, buffer.num_max_tokens_per_rank, num_tokens, num_topk, args.mma_type)
             x_fp8, x_sf, x_sf_tma = _cast_fp8_for_mega_moe_inference(x)
             x = (x_fp8, x_sf)
             shared_x = (x_fp8, x_sf_tma)
             if num_shared_experts > 0:
-                shared_l1_x_sf = _to_shared_mega_moe_inference_sf_layout(x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
+                shared_l1_x_sf = {}
+                for hint in {None, args.num_tokens_for_block_m}:
+                    block_m = deep_gemm.get_block_m_for_mega_moe_inference(
+                        num_ranks, num_experts, buffer.num_max_tokens_per_rank,
+                        num_tokens if hint is None else hint, num_topk, args.mma_type)
+                    shared_l1_x_sf[hint] = _to_shared_mega_moe_inference_sf_layout(
+                        x_sf, block_m, buffer.shared_l1_acts_sf.shape[0])
             cast_weights = _cast_weights_to_fp8 if args.mma_type == 'fp8xfp8' else _cast_weights_to_fp4
             l1_weights = cast_weights(l1_weights)
             l2_weights = cast_weights(l2_weights)
@@ -246,20 +256,20 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Run fused mega MoE
     # NOTES: copy x into buffer before each call because debug mode zeros the entire buffer
-    def copy_inputs_to_buffer():
+    def copy_inputs_to_buffer(hint):
         if is_bf16xbf16:
             buffer.x[:num_tokens].copy_(x)
         else:
             buffer.x[:num_tokens].copy_(x[0])
             buffer.x_sf[:num_tokens].copy_(x[1])
             if num_shared_experts > 0:
-                _copy_fp8_sf(buffer.shared_l1_acts_sf, shared_l1_x_sf, num_tokens)
+                _copy_fp8_sf(buffer.shared_l1_acts_sf, shared_l1_x_sf[hint], num_tokens)
         buffer.topk_idx[:num_tokens].copy_(topk_idx)
         buffer.topk_weights[:num_tokens].copy_(topk_weights)
 
-    def run_fused():
+    def run_fused(hint=args.num_tokens_for_block_m):
         cumulative_local_expert_recv_stats_fused.copy_(initial_cumulative_local_expert_recv_stats_fused)
-        copy_inputs_to_buffer()
+        copy_inputs_to_buffer(hint)
 
         y = torch.empty((num_tokens, hidden), dtype=output_dtype, device='cuda')
         kernel_kwargs = dict(
@@ -267,7 +277,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             sym_buffer=buffer,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
             activation_clamp=args.activation_clamp,
-            fast_math=bool(args.fast_math))
+            fast_math=bool(args.fast_math), num_tokens_for_block_m=hint)
         if not is_bf16xbf16:
             kernel_kwargs.update(rms_weights=rms_weights if args.rms_norm else None, rms_eps=args.rms_eps)
         if num_shared_experts > 0:
@@ -305,7 +315,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         return
 
     # Non-overlapped baseline: EP dispatch + GEMM + EP combine
-    deep_ep, tilelang_ops, tilelang_bench, is_legacy_loaded = import_baseline()
+    deep_ep, tilelang_ops, tilelang_bench, is_legacy_loaded = \
+        (None, None, None, False) if args.skip_legacy else import_baseline()
     alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
     deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
     num_correctness_tests = 1 if args.num_correctness_tests is None else args.num_correctness_tests
@@ -420,6 +431,62 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     else:
         create_inputs()
 
+    if args.num_tokens_for_block_m is not None:
+        torch.cuda.synchronize()
+        dist.barrier()
+        reference_y, reference_stats = run_fused(None)
+        reference_stats = reference_stats.clone()
+        hinted_y, hinted_stats = run_fused()
+        torch.cuda.synchronize()
+        assert torch.equal(hinted_stats, reference_stats)
+        assert torch.equal(hinted_y, reference_y), f'calc_diff={calc_diff(hinted_y, reference_y)}'
+        dist.barrier()
+        graphs, graph_outputs = {}, {}
+        for name, hint in [('local', None), ('hint', args.num_tokens_for_block_m)]:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                graph_y, graph_stats = run_fused(hint)
+            graphs[name] = graph
+            graph_outputs[name] = (graph_y, graph_stats)
+            for _ in range(8):
+                dist.barrier()
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(graph_stats, reference_stats)
+                assert torch.equal(graph_y, reference_y), f'calc_diff={calc_diff(graph_y, reference_y)}'
+        dist_print(' > Block-M hint: exact outputs and receive counts (eager + 8 graph replays)', once_in_node=True)
+
+        # Alternate the two graphs in one process; include input staging and
+        # the complete MoE, but keep L2 flushing and rank alignment outside timing.
+        flush = torch.empty(256 * 1024 * 1024, dtype=torch.uint8, device='cuda')
+        barrier = torch.zeros(1, device='cuda')
+        elapsed = torch.zeros(1, dtype=torch.float64, device='cuda')
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        measurements = {'local': [], 'hint': []}
+        for round_idx in range(6):
+            order = ('local', 'hint') if round_idx % 2 == 0 else ('hint', 'local')
+            for name in order:
+                samples = []
+                for _ in range(10):
+                    flush.zero_()
+                    dist.all_reduce(barrier, group=group)
+                    start.record()
+                    graphs[name].replay()
+                    end.record()
+                    end.synchronize()
+                    elapsed.fill_(start.elapsed_time(end) * 1000)
+                    dist.all_reduce(elapsed, op=dist.ReduceOp.MAX, group=group)
+                    samples.append(elapsed.item())
+                measurements[name].append(statistics.median(samples))
+                graph_y, graph_stats = graph_outputs[name]
+                assert torch.equal(graph_stats, reference_stats)
+                assert torch.equal(graph_y, reference_y), f'calc_diff={calc_diff(graph_y, reference_y)}'
+        dist_print('Block-M hint A/B: ' + json.dumps({
+            'hint': args.num_tokens_for_block_m,
+            'round_medians_us': measurements,
+            'median_us': {name: statistics.median(values) for name, values in measurements.items()},
+        }), once_in_node=True)
+
     # Count local received tokens
     gathered_topk_idx = uneven_all_gather(topk_idx, group=group)
     gathered_topk_idx[(gathered_topk_idx < rank_idx * num_experts_per_rank) | \
@@ -510,6 +577,8 @@ if __name__ == '__main__':
     # Model settings
     parser.add_argument('--num-max-tokens-per-rank', type=int, default=8192, help='Number of maximum tokens per rank')
     parser.add_argument('--num-tokens', type=int, default=0, help='Number of tokens per rank (follow max minus removed if 0)')
+    parser.add_argument('--num-tokens-per-rank', type=int, nargs='+', help='Explicit EP input counts, including zero')
+    parser.add_argument('--num-tokens-for-block-m', type=int, help='Tile-selection hint; also validate against local selection')
     parser.add_argument('--num-max-removed-tokens', type=int, default=0, help='Maximum number of tokens to remove')
     parser.add_argument('--hidden', type=int, default=7168, help='Hidden size')
     parser.add_argument('--intermediate-hidden', type=int, default=3072, help='Intermediate hidden size')
@@ -527,6 +596,7 @@ if __name__ == '__main__':
 
     # Test settings
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
+    parser.add_argument('--skip-legacy', action='store_true', help='Skip the separate DeepEP/TileLang baseline')
     parser.add_argument('--dump-profile-traces', type=str, default='', help='Dump profiling trace JSONs')
     parser.add_argument('--local-rank-idx', type=int, default=None, help='Run as single process with this local rank (e.g. for NCU prof)')
     args = parser.parse_args()

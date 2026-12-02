@@ -28,7 +28,8 @@ static void sm100_bf16_mega_moe_inference(
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
-    const bool& fast_math
+    const bool& fast_math,
+    const int& num_tokens_for_block_m
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -38,7 +39,7 @@ static void sm100_bf16_mega_moe_inference(
     // Heuristics
     const auto config = get_mega_moe_inference_config(
         num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, 0, MmaKind::BF16);
 
     // Make tensormap
