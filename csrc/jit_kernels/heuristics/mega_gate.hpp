@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <format>
 #include <iostream>
+#include <mutex>
 #include <unordered_set>
 #include <vector>
 
@@ -179,7 +180,9 @@ static MegaGateConfig get_mega_gate_config(const int& num_tokens, const int& hid
     if (deep_jit::get_env<int>("DG_PRINT_CONFIGS")) {
         const auto key = std::format("MegaGateConfig(num_tokens={}, hidden={}, num_routed_experts={}, deterministic={})",
                                      num_tokens, hidden, num_routed_experts, deterministic);
+        static std::mutex mutex;
         static std::unordered_set<std::string> printed;
+        const std::lock_guard lock(mutex);
         if (printed.count(key) == 0) {
             std::cout << key << ": " << config << std::endl;
             printed.insert(key);

@@ -17,7 +17,7 @@ public:
     std::atomic<bool> deterministic_algorithms{false};
     std::atomic<int> block_m_multiple_of{1};
     std::atomic<int> block_n_multiple_of{1};
-    int mk_alignment_for_contiguous_layout = kLegacyMKAlignmentForContiguousLayout;
+    std::atomic<int> mk_alignment_for_contiguous_layout{kLegacyMKAlignmentForContiguousLayout};
 
     void use_deterministic_algorithms(const bool enabled) {
         deterministic_algorithms.store(enabled, std::memory_order_relaxed);
@@ -49,11 +49,11 @@ public:
     }
 
     void set_mk_alignment_for_contiguous_layout(const int& new_value) {
-        mk_alignment_for_contiguous_layout = new_value;
+        mk_alignment_for_contiguous_layout.store(new_value, std::memory_order_relaxed);
     }
 
     int get_mk_alignment_for_contiguous_layout() const {
-        return mk_alignment_for_contiguous_layout;
+        return mk_alignment_for_contiguous_layout.load(std::memory_order_relaxed);
     }
 
     static int get_theoretical_mk_alignment_for_contiguous_layout(const std::optional<int>& expected_m) {

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cmath>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 
@@ -13,16 +15,20 @@ namespace deep_gemm::mega_gate {
 static const torch::Tensor& get_score_barriers(const torch::TensorOptions& options) {
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
+    static std::shared_mutex mutex;
     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> score_barriers_by_stream;
-    auto& score_barriers = score_barriers_by_stream[stream];
-    if (not score_barriers.defined()) {
-        // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
-        score_barriers = torch::zeros(
-            {mega_gate_layout::kNumMaxTokenBlocks, mega_gate_layout::kScoreBarrierLineBytes},
-            options.dtype(torch::kByte));
+    {
+        const std::shared_lock lock(mutex);
+        if (const auto iterator = score_barriers_by_stream.find(stream); iterator != score_barriers_by_stream.end())
+            return iterator->second;
     }
-    return score_barriers;
+    // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
+    DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
+    auto created = torch::zeros(
+        {mega_gate_layout::kNumMaxTokenBlocks, mega_gate_layout::kScoreBarrierLineBytes},
+        options.dtype(torch::kByte));
+    const std::unique_lock lock(mutex);
+    return score_barriers_by_stream.try_emplace(stream, std::move(created)).first->second;
 }
 
 /**
