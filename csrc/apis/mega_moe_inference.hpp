@@ -189,8 +189,11 @@ static void fp8_fp4_mega_moe_inference(
     const std::optional<float>& activation_clamp_opt,
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weights,
-    const std::optional<float>& rms_eps
+    const std::optional<float>& rms_eps,
+    const std::optional<int>& num_tokens_for_block_m
 ) {
+    if (num_tokens_for_block_m.has_value())
+        DG_HOST_ASSERT(*num_tokens_for_block_m >= 0 and *num_tokens_for_block_m <= num_max_tokens_per_rank);
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
 
@@ -304,7 +307,7 @@ static void fp8_fp4_mega_moe_inference(
             num_tokens, num_topk,
             hidden, intermediate_hidden,
             activation_clamp, fast_math,
-            rms_weights, rms_eps.value_or(0.0f)
+            rms_weights, rms_eps.value_or(0.0f), num_tokens_for_block_m.value_or(num_tokens)
         );
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
@@ -329,8 +332,11 @@ static void bf16_mega_moe_inference(
     const int& num_experts, const int& num_topk,
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
-    const bool& fast_math
+    const bool& fast_math,
+    const std::optional<int>& num_tokens_for_block_m
 ) {
+    if (num_tokens_for_block_m.has_value())
+        DG_HOST_ASSERT(*num_tokens_for_block_m >= 0 and *num_tokens_for_block_m <= num_max_tokens_per_rank);
     // Config checks
     const auto num_tokens = static_cast<int>(y.size(0));
     DG_HOST_ASSERT(activation == "swiglu");
@@ -413,7 +419,7 @@ static void bf16_mega_moe_inference(
             num_shared_experts,
             num_tokens, num_topk,
             hidden, intermediate_hidden,
-            activation_clamp, fast_math
+            activation_clamp, fast_math, num_tokens_for_block_m.value_or(num_tokens)
         );
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");

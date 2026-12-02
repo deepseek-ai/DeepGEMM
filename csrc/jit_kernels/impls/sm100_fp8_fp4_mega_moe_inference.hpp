@@ -34,7 +34,8 @@ static void sm100_fp8_fp4_mega_moe_inference(
     const float& activation_clamp,
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weights,
-    const float& rms_eps
+    const float& rms_eps,
+    const int& num_tokens_for_block_m
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -45,7 +46,7 @@ static void sm100_fp8_fp4_mega_moe_inference(
     // Heuristics
     const auto config = get_mega_moe_inference_config(
         num_ranks, num_experts, num_experts_per_rank,
-        num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden,
+        num_max_tokens_per_rank, num_tokens_for_block_m, num_topk, hidden, intermediate_hidden,
         num_ring_tokens, num_sf_ring_tokens,
         MmaKind::MXFP8FP4);
 
