@@ -720,10 +720,50 @@ def test_sparse_mqa_logits() -> None:
 
 
 
+def test_paged_mqa_logits_all_zero_context_lens():
+    is_varlen = get_arch_major() == 10
+    block_kv = 64
+    max_context_len = 256
+    num_kv_blocks = 4
+
+    for fmt, dtype in mqa_logits_formats():
+        _, head_dims = mqa_logits_heads(fmt == 'mxfp4')
+        head_dim = head_dims[-1]
+        num_heads = 64
+        kv_cache_cast = {'fp8': kv_cache_cast_to_fp8, 'mxfp4': kv_cache_cast_to_mxfp4, 'mxfp8': kv_cache_cast_to_mxfp8}[fmt]
+        kv_raw = torch.zeros((num_kv_blocks, block_kv, 1, head_dim), device='cuda', dtype=torch.bfloat16)
+        kv_in, _ = kv_cache_cast(kv_raw)
+
+        for batch_size, next_n in ((32, 2), (31, 1), (64, 1)):
+            if is_varlen and next_n != 1:
+                continue
+            indices = torch.arange(batch_size, device='cuda', dtype=torch.int32) if is_varlen else None
+            q = torch.zeros((batch_size, next_n, num_heads, head_dim), device='cuda', dtype=torch.bfloat16)
+            q_in, _ = quantize_mqa_q(q, fmt)
+            weights = to_mqa_weights(torch.ones((batch_size * next_n, num_heads), device='cuda', dtype=dtype))
+            context_lens = torch.zeros((batch_size, next_n), device='cuda', dtype=torch.int32)
+            block_table = torch.zeros((batch_size, num_kv_blocks), device='cuda', dtype=torch.int32)
+
+            schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
+                context_lens, block_kv, deep_gemm.get_num_sms(), indices
+            )
+            assert torch.all(schedule_meta[:, 0] == batch_size)
+            assert torch.all(schedule_meta[:, 1] == 0)
+
+            logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+                q_in, kv_in, weights, context_lens, block_table, schedule_meta, max_context_len,
+                indices=indices,
+            )
+            torch.cuda.synchronize()
+            assert logits.shape == (batch_size * next_n, max_context_len)
+            assert logits.dtype == dtype
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
     random.seed(0)
 
     test_mqa_logits()
     test_paged_mqa_logits()
+    test_paged_mqa_logits_all_zero_context_lens()
     test_sparse_mqa_logits()
