@@ -2,6 +2,8 @@
 
 #include <cstdio>
 #include <format>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 
 #include <c10/cuda/CUDAGraphsC10Utils.h>
@@ -79,16 +81,20 @@ static uint32_t get_norm_partitions(const int hidden, const int num_tokens,
 static const torch::Tensor& get_split_barriers(const torch::TensorOptions& options) {
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
+    static std::shared_mutex mutex;
     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> split_barriers_by_stream;
-    auto& split_barriers = split_barriers_by_stream[stream];
-    if (not split_barriers.defined()) {
-        // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
-        split_barriers = torch::zeros(
-            {mhc_layout::kNumSplitBarriers, mhc_layout::kNumMaxMBlocks, mhc_layout::kSplitBarrierLineBytes},
-            options.dtype(torch::kByte));
+    {
+        const std::shared_lock lock(mutex);
+        if (const auto iterator = split_barriers_by_stream.find(stream); iterator != split_barriers_by_stream.end())
+            return iterator->second;
     }
-    return split_barriers;
+    // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
+    DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
+    auto created = torch::zeros(
+        {mhc_layout::kNumSplitBarriers, mhc_layout::kNumMaxMBlocks, mhc_layout::kSplitBarrierLineBytes},
+        options.dtype(torch::kByte));
+    const std::unique_lock lock(mutex);
+    return split_barriers_by_stream.try_emplace(stream, std::move(created)).first->second;
 }
 
 static void sm100_mega_mhc(

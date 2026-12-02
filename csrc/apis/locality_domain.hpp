@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <c10/util/accumulate.h>
 #include <c10/util/strides.h>
 #include <torch/python.h>
@@ -118,6 +120,7 @@ static torch::Tensor probe_sm_locality_domains() {
 }
 
 static torch::Tensor get_sm_locality_domains() {
+    const std::lock_guard lock(runtime->locality_mutex);
     if (not runtime->sm_locality_domains.defined())
         runtime->sm_locality_domains = is_localization_available() ? probe_sm_locality_domains() : get_even_sm_locality_domains();
     return runtime->sm_locality_domains;
@@ -136,8 +139,10 @@ static torch::Tensor balance_sm_locality_domains(const torch::Tensor& sm_domain)
 }
 
 static torch::Tensor get_balanced_sm_locality_domains() {
+    const auto sm_domains = get_sm_locality_domains();
+    const std::lock_guard lock(runtime->locality_mutex);
     if (not runtime->balanced_sm_locality_domains.defined())
-        runtime->balanced_sm_locality_domains = balance_sm_locality_domains(get_sm_locality_domains());
+        runtime->balanced_sm_locality_domains = balance_sm_locality_domains(sm_domains);
     return runtime->balanced_sm_locality_domains;
 }
 

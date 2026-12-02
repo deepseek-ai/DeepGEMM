@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <format>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 
 #include <c10/cuda/CUDAGraphsC10Utils.h>
@@ -18,13 +20,19 @@ namespace deep_gemm::experimental {
 static const torch::Tensor& get_v41f_wv_o_proj_ready(const torch::TensorOptions& options,
                                                      const int& num_m_blocks, const int& num_elements) {
     const auto stream = at::cuda::getCurrentCUDAStream();
+    static std::shared_mutex mutex;
     static std::unordered_map<c10::cuda::CUDAStream, std::unordered_map<int, torch::Tensor>> ready_by_stream;
-    auto& ready = ready_by_stream[stream][num_m_blocks];
-    if (not ready.defined()) {
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
-        ready = torch::zeros({num_elements}, options.dtype(torch::kLong));
+    {
+        const std::shared_lock lock(mutex);
+        if (const auto by_stream = ready_by_stream.find(stream); by_stream != ready_by_stream.end()) {
+            if (const auto iterator = by_stream->second.find(num_m_blocks); iterator != by_stream->second.end())
+                return iterator->second;
+        }
     }
-    return ready;
+    DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
+    auto created = torch::zeros({num_elements}, options.dtype(torch::kLong));
+    const std::unique_lock lock(mutex);
+    return ready_by_stream[stream].try_emplace(num_m_blocks, std::move(created)).first->second;
 }
 
 // V41F grouped Wv projection -> per-32 FP8 quantization -> output projection.

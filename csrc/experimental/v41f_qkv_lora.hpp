@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -16,10 +17,12 @@
 
 namespace deep_gemm::experimental {
 
-static const torch::Tensor& get_v41f_qkv_barriers(const torch::TensorOptions& options, const int& num_m_blocks) {
+static torch::Tensor get_v41f_qkv_barriers(const torch::TensorOptions& options, const int& num_m_blocks) {
     const auto stream = at::cuda::getCurrentCUDAStream();
+    static std::mutex mutex;
     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> barriers_by_stream;
     static std::vector<torch::Tensor> retired_barriers;
+    const std::lock_guard lock(mutex);
     auto& barriers = barriers_by_stream[stream];
     if (not barriers.defined() or barriers.numel() < 32 + 96ll * num_m_blocks) {
         // Initialize before capture; replay must not reset state shared with eager calls.

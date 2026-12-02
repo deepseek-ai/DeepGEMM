@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 
 #include <c10/cuda/CUDAGraphsC10Utils.h>
@@ -290,14 +292,18 @@ static const torch::Tensor& get_sparse_mqa_logits_workspace(const torch::TensorO
     DG_HOST_ASSERT(num_q_tokens <= kNumMaxQTokens);
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
+    static std::shared_mutex mutex;
     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> workspaces;
-    auto& workspace = workspaces[stream];
-    if (not workspace.defined()) {
-        // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
-        workspace = torch::zeros({kNumWorkspaceBytes}, options.dtype(torch::kByte));
+    {
+        const std::shared_lock lock(mutex);
+        if (const auto iterator = workspaces.find(stream); iterator != workspaces.end())
+            return iterator->second;
     }
-    return workspace;
+    // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
+    DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
+    auto created = torch::zeros({kNumWorkspaceBytes}, options.dtype(torch::kByte));
+    const std::unique_lock lock(mutex);
+    return workspaces.try_emplace(stream, std::move(created)).first->second;
 }
 
 // Each sparse-index row starts with the valid blocks inferred from its KV length. This prefix must

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -46,7 +47,9 @@ static GemmConfig get_best_config(const GemmDesc& desc) {
         ss << desc;
         const auto key = ss.str();
 
+        static std::mutex mutex;
         static std::unordered_set<std::string> printed;
+        const std::lock_guard lock(mutex);
         if (printed.count(key) == 0) {
             std::cout << desc << ": " << gemm_config << ", " << layout_info << std::endl;
             printed.insert(key);

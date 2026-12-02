@@ -4,6 +4,7 @@
 #include <cmath>
 #include <format>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -249,7 +250,9 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
         const auto key = std::format(
             "MegaMoEInferenceConfig(num_ranks={}, num_experts={}, hidden={}, intermediate_hidden={}, num_max_tokens_per_rank={}, num_tokens={}, num_topk={})",
             num_ranks, num_experts, hidden, intermediate_hidden, num_max_tokens_per_rank, num_tokens, num_topk);
+        static std::mutex mutex;
         static std::unordered_set<std::string> printed;
+        const std::lock_guard lock(mutex);
         if (printed.count(key) == 0) {
             std::cout << key << ": " << config << std::endl;
             printed.insert(key);
