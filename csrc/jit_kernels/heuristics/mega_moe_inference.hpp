@@ -45,8 +45,7 @@ struct MegaMoEInferenceConfig {
     int num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads;
 
     // Dispatch pull config
-    int num_bytes_per_pull;
-    int num_pull_tokens;
+    int num_warps_per_pull_token;
 
     friend std::ostream& operator << (std::ostream& os, const MegaMoEInferenceConfig& config) {
         os << "MegaMoEInferenceConfig("
@@ -61,8 +60,7 @@ struct MegaMoEInferenceConfig {
            << ", num_dispatch_threads=" << config.num_dispatch_threads
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
-           << ", num_bytes_per_pull=" << config.num_bytes_per_pull
-           << ", num_pull_tokens=" << config.num_pull_tokens << ")";
+           << ", num_warps_per_pull_token=" << config.num_warps_per_pull_token << ")";
         return os;
     }
 };
@@ -131,7 +129,7 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     const int& smem_capacity,
     const int& num_experts, const int& hidden,
     const int& block_m, const int& block_n, const int& block_k, 
-    const int& num_bytes_per_pull, const int& num_pull_tokens, const int& store_block_m,
+    const int& num_warps_per_pull_token, const int& store_block_m,
     const int& sf_block_m, const int& sf_block_n, const int& gran_k,
     const int& num_dispatch_warps, const int& num_epilogue_warps,
     const MmaKind& mma_kind) {
@@ -143,12 +141,11 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     // Always multicast on A
     const int load_block_m = block_m / 2;
 
-    // Dispatch region
-    const int smem_expert_count_size = align(
-        num_experts * static_cast<int>(sizeof(uint32_t)), kSmemAlignment);
-    const int smem_send_buffers_size = align(
-        num_dispatch_warps * (num_bytes_per_pull * num_pull_tokens), kSmemAlignment);
-    const int smem_dispatch_size = smem_expert_count_size + smem_send_buffers_size;
+    // Dispatch region: the per-expert token counts, then in the same space the tokens that each pull group's leader
+    // warp passes to the other warps (source and destination pointers)
+    const int smem_expert_count_size = num_experts * static_cast<int>(sizeof(uint32_t));
+    const int smem_pull_tokens_size = num_dispatch_warps / num_warps_per_pull_token * 2 * static_cast<int>(sizeof(void*));
+    const int smem_dispatch_size = align(std::max(smem_expert_count_size, smem_pull_tokens_size), kSmemAlignment);
 
     // C/D output region: max of L1 output staging and L2 BF16 staging.
     const auto num_epilogue_warpgroups = num_epilogue_warps / 4;
@@ -160,9 +157,9 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe_inference(
     constexpr int kNumScheduleStages = 2;
     const int smem_task_info = kNumScheduleStages * static_cast<int>(sizeof(mega_moe::inference::TaskInfo<true>));
 
-    // Barriers (stage-independent): dispatch + tensor memory full/empty + combine (2 per epilogue warp)
+    // Barriers (stage-independent): tensor memory full/empty + combine (2 per epilogue warp)
     // + schedule task publish full/empty barriers.
-    const int smem_barriers = (num_dispatch_warps + kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
+    const int smem_barriers = (kNumEpilogueStages * 2 + num_epilogue_warps * 2 + kNumScheduleStages * 2) * 8;
 
     // Amax warp-pair reduction buffer for SwiGLU's cross-warp amax exchange.
     const int smem_amax_reduction = is_mma_with_sf(mma_kind) ?
@@ -220,15 +217,18 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     const int num_dispatch_threads = 128;
     const int num_non_epilogue_threads = 128;
 
-    // Dispatch config
-    const auto [num_bytes_per_pull, num_pull_tokens] = mega_moe::get_pull_config(
-        hidden * get_num_mma_elem_bytes(mma_kind));
+    // Warps per pulled token: larger groups land a token sooner, smaller ones keep more tokens in flight
+    // NOTES: for FP8xFP4, the pull load weighs a block's tokens against the expert's GEMM work; BF16 GEMMs take longer
+    // per token, so only the block size matters there
+    const float pull_load = block_m * 1e6f / (3.0f * intermediate_hidden * hidden);
+    const int num_warps_per_pull_token = mma_kind == MmaKind::BF16 ?
+        (block_m <= 64 ? 4 : 2) : (pull_load <= 1.5f ? 4 : (pull_load <= 6.0f ? 2 : 1));
 
     // Pipeline
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_inference(
         SM100ArchSpec::smem_capacity,
         num_experts, hidden,
-        block_m, block_n, block_k, num_bytes_per_pull, num_pull_tokens, store_block_m,
+        block_m, block_n, block_k, num_warps_per_pull_token, store_block_m,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind);
@@ -241,7 +241,7 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
         swizzle_acts_mode, swizzle_weights_mode,
         num_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
-        num_bytes_per_pull, num_pull_tokens
+        num_warps_per_pull_token
     );
 
     // Print configs for the first time
