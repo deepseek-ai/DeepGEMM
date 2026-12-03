@@ -448,6 +448,69 @@ def test_paged_mqa_logits():
     print()
 
 
+def test_mqa_logits_empty_kv():
+    # SM100 only: Q blocks and requests without any KV (`ke == ks`, `context_len == 0`) mixed with non-empty ones
+    if get_arch_major() != 10:
+        return
+    print('Testing MQA Logits with empty KV:')
+    for fmt, dtype in mqa_logits_formats():
+        num_heads, head_dim = 64, 128
+
+        # Contiguous KV: whole runs of empty rows in the middle and at the end, with and without a schedule
+        seq_len, seq_len_kv = 1024, 4096
+        q = torch.randn(seq_len, num_heads, head_dim, device='cuda', dtype=torch.bfloat16)
+        kv = torch.randn(seq_len_kv, head_dim, device='cuda', dtype=torch.bfloat16)
+        weights = to_mqa_weights(torch.randn(seq_len, num_heads, device='cuda', dtype=dtype))
+        ks = torch.zeros(seq_len, dtype=torch.int, device='cuda')
+        ke = torch.randint(1, seq_len_kv + 1, (seq_len, ), dtype=torch.int, device='cuda')
+        ke[256:640] = 0
+        ke[896:] = 0
+        q_in, q_simulated = quantize_mqa_q(q, fmt)
+        kv_in, kv_simulated = quantize_mqa_q(kv, fmt)
+        simulated_logits, _ = ref_mqa_logits(q_simulated, kv_simulated, weights.float(), ks, ke)
+        max_seqlen_k = (ke - ks).max().item()
+        valid = torch.arange(max_seqlen_k, device='cuda')[None, :] < (ke - ks)[:, None]
+        kwargs = dict(q=q_in, kv=kv_in, weights=weights, cu_seq_len_k_start=ks, cu_seq_len_k_end=ke, max_seqlen_k=max_seqlen_k)
+        for schedule_meta in (None, deep_gemm.get_mqa_logits_metadata(ks, ke, seq_len_kv, num_heads)):
+            logits = deep_gemm.fp8_fp4_mqa_logits(**kwargs, schedule_meta=schedule_meta).float().masked_fill(~valid, 0)
+            diff = calc_diff(logits, simulated_logits[:, :max_seqlen_k].masked_fill(~valid, 0))
+            assert_check(diff < mqa_logits_tolerances(fmt)[1], f'Contiguous diff: {diff}')
+
+        # Paged KV: requests with `context_len == 0` between non-empty ones
+        num_sequences, block_kv = 64, 64
+        tokens_per_seq = torch.randint(1, 5, (num_sequences, ), device='cuda', dtype=torch.int)
+        indices = torch.arange(num_sequences, device='cuda', dtype=torch.int).repeat_interleave(tokens_per_seq)
+        num_q_tokens = tokens_per_seq.sum().item()
+        context_lens = torch.randint(1, 2048, (num_sequences, ), device='cuda', dtype=torch.int)
+        context_lens[torch.arange(num_sequences, device='cuda') % 3 != 0] = 0
+        context_lens_nextn = context_lens.repeat_interleave(tokens_per_seq).view(-1, 1)
+        num_blocks_per_seq = ceil_div(context_lens, block_kv)
+        max_model_len = max(num_blocks_per_seq.max().item(), 1) * block_kv
+        num_total_blocks = max(num_blocks_per_seq.sum().item(), 1)
+        kv_cache = torch.randn((num_total_blocks, block_kv, 1, head_dim), device='cuda', dtype=torch.bfloat16)
+        block_table = torch.zeros((num_sequences, max_model_len // block_kv), device='cuda', dtype=torch.int)
+        offset = 0
+        for i, num_blocks in enumerate(num_blocks_per_seq.tolist()):
+            block_table[i, :num_blocks] = torch.arange(offset, offset + num_blocks, device='cuda', dtype=torch.int)
+            offset += num_blocks
+        block_table = block_table.repeat_interleave(tokens_per_seq, dim=0)
+        q = torch.randn((num_q_tokens, 1, num_heads, head_dim), device='cuda', dtype=torch.bfloat16)
+        weights = to_mqa_weights(torch.randn((num_q_tokens, num_heads), device='cuda', dtype=dtype))
+        q_in, q_simulated = quantize_mqa_q(q, fmt)
+        kv_in, kv_simulated = {'mxfp4': kv_cache_cast_to_mxfp4, 'mxfp8': kv_cache_cast_to_mxfp8}[fmt](kv_cache)
+        simulated_logits = ref_paged_mqa_logits(q_simulated, kv_simulated, weights.float(), context_lens_nextn, block_table, max_model_len)
+        schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
+            context_lens=context_lens_nextn, block_kv=block_kv, num_sms=deep_gemm.get_num_sms(), indices=indices)
+        logits = deep_gemm.fp8_fp4_paged_mqa_logits(
+            q=q_in, kv_cache=kv_in, weights=weights, context_lens=context_lens_nextn, block_table=block_table,
+            schedule_meta=schedule_meta, max_context_len=max_model_len, indices=indices)
+        valid = torch.arange(max_model_len, device='cuda')[None, :] < context_lens_nextn.view(-1, 1)
+        diff = calc_diff(logits.float().masked_fill(~valid, 0), simulated_logits.masked_fill(~valid, 0))
+        assert_check(diff < mqa_logits_tolerances(fmt)[1], f'Paged diff: {diff}')
+        print(f' > Fmt={fmt:5}: OK')
+    print()
+
+
 def make_sparse_kv_block_indices(context_lens: List[int], request_indices: List[int] | None,
                                  sparse_block_kv: int, num_max_sparse_blocks: int,
                                  seed: int, context_starts: List[int] | None = None) -> Tuple[torch.Tensor, List[int]]:
@@ -725,5 +788,6 @@ if __name__ == '__main__':
     random.seed(0)
 
     test_mqa_logits()
+    test_mqa_logits_empty_kv()
     test_paged_mqa_logits()
     test_sparse_mqa_logits()
