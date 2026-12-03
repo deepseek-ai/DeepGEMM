@@ -217,8 +217,17 @@ struct SM100PagedMQALogitsScheduler {
                (current.q_token_start != end_q_token_idx or current_kv_split_base < end_kv_split_idx);
     }
 
-    // Emit the next Q-block task
+    // Emit the next Q-block task, skipping requests without KV splits (`context_len == 0`):
+    // their tasks would issue an SF_Q UTCCP that no MMA commit ever orders before the Q stage is reused or TMEM is freed
     CUTLASS_DEVICE bool next_q_block(MQALogitsTask& task) {
+        while (next_q_block_with_empty(task)) {
+            if (task.num_kv_splits > 0)
+                return true;
+        }
+        return false;
+    }
+
+    CUTLASS_DEVICE bool next_q_block_with_empty(MQALogitsTask& task) {
         if (not has_work())
             return false;
 
