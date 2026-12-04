@@ -35,13 +35,13 @@ CUTLASS_DEVICE void tensor_map_replace_global_inner_dim_stride_in_smem(cute::Tma
 CUTLASS_DEVICE void mbarrier_arrive(
     cutlass::arch::ClusterTransactionBarrier* ptr) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0]; \n\t" ::
-                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
+                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))) : "memory");
 }
 
 CUTLASS_DEVICE void mbarrier_arrive_count(
     cutlass::arch::ClusterTransactionBarrier& barrier, const uint32_t count) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0], %1;" ::
-                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&barrier))), "r"(count));
+                 "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&barrier))), "r"(count) : "memory");
 }
 
 CUTLASS_DEVICE void mbarrier_arrive_count_pred(
@@ -52,13 +52,13 @@ CUTLASS_DEVICE void mbarrier_arrive_count_pred(
         "setp.ne.b32 p, %2, 0;\n\t"
         "@p mbarrier.arrive.shared::cta.b64 _, [%0], %1;\n\t"
         "}" ::
-        "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&barrier))), "r"(count), "r"(static_cast<uint32_t>(pred)));
+        "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&barrier))), "r"(count), "r"(static_cast<uint32_t>(pred)) : "memory");
 }
 
 CUTLASS_DEVICE void mbarrier_arrive_and_set_tx(
     cutlass::arch::ClusterTransactionBarrier* ptr, const uint32_t& num_bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%1], %0; \n\t" ::
-                 "r"(num_bytes), "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
+                 "r"(num_bytes), "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))) : "memory");
 }
 
 CUTLASS_DEVICE void mbarrier_wait_and_flip_phase(
@@ -73,7 +73,7 @@ CUTLASS_DEVICE void mbarrier_wait_and_flip_phase(
         "DONE: \n\t"
         "}" ::
         "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))),
-        "r"(phase), "r"(0x989680));
+        "r"(phase), "r"(0x989680) : "memory");
     phase ^= 1;
 }
 
