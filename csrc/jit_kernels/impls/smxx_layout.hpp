@@ -45,6 +45,18 @@ static void __instantiate_kernel() {{
     }
 };
 
+// The kernels below load SFs with vectorized loads, so `data_ptr()` must be aligned to the vector width.
+// A contiguous slice (e.g. `sf[1:]`) may not be.
+static bool is_data_ptr_aligned(const torch::Tensor& t, const int& num_bytes) {
+    return reinterpret_cast<std::uintptr_t>(t.data_ptr()) % num_bytes == 0;
+}
+
+// Vector width of an `sf_k`-float row, as chosen by `utils::Vectorized`
+static int get_sf_row_vec_bytes(const int& sf_k) {
+    const auto num_bytes = sf_k * static_cast<int>(sizeof(float));
+    return num_bytes % 16 == 0 ? 16 : (num_bytes % 8 == 0 ? 8 : 4);
+}
+
 static std::tuple<int, int, int, int, int, torch::Tensor> preprocess_sf(const torch::Tensor& sf) {
     // NOTES: for the extreme performance, you may rewrite/fuse this function in CUDA
     const auto dim = sf.dim();
@@ -61,15 +73,16 @@ static torch::Tensor get_mn_major_tma_aligned_tensor(const torch::Tensor& sf) {
     const auto [dim, num_sf_batches, mn, sf_k, tma_aligned_mn, batched_sf] = preprocess_sf(sf);
 
     // The last kernel already gives a column-major TMA aligned layout
-    if ((batched_sf.stride(0) == tma_aligned_mn * sf_k or dim == 2) and batched_sf.stride(1) == 1 and batched_sf.stride(2) == tma_aligned_mn)
+    if ((batched_sf.stride(0) == tma_aligned_mn * sf_k or dim == 2) and batched_sf.stride(1) == 1 and batched_sf.stride(2) == tma_aligned_mn and
+        is_data_ptr_aligned(batched_sf, 16))
         return (dim == 2) ? batched_sf.squeeze(0) : batched_sf;
 
     const auto out = torch::empty_strided({num_sf_batches, mn, sf_k},
                                           {tma_aligned_mn * sf_k, 1, tma_aligned_mn},
                                           batched_sf.options());
 
-    if (not batched_sf.is_contiguous()) {
-        // Fallback to PyTorch's slow copy if not contiguous
+    if (not batched_sf.is_contiguous() or not is_data_ptr_aligned(batched_sf, get_sf_row_vec_bytes(sf_k))) {
+        // Fallback to PyTorch's slow copy if not contiguous or misaligned
         // ReSharper disable once CppExpressionWithoutSideEffects
         out.copy_(batched_sf);
     } else {
@@ -159,6 +172,10 @@ static torch::Tensor get_mn_major_tma_aligned_packed_ue8m0_tensor(const torch::T
         const auto smem_sf_k = sf_k < block_sf_k ? sf_k : block_sf_k + 1;
         const auto smem_size = block_mn * smem_sf_k * 4 + psum_smem_elems * 4;
 
+        // Copy misaligned SFs, as the kernel loads `uint4` if `sf_k < block_sf_k`, otherwise one vector per row
+        const auto in_vec_bytes = sf_k < block_sf_k ? 16 : get_sf_row_vec_bytes(sf_k);
+        const auto in_sf = is_data_ptr_aligned(batched_sf, in_vec_bytes) ? batched_sf : batched_sf.clone();
+
         // Compile
         const auto kernel = jit->compile("transpose_and_pack_fp32_into_ue8m0", std::format(R"(
 #include <deep_gemm/impls/smxx_layout.cuh>
@@ -179,12 +196,12 @@ static void __instantiate_kernel() {{
                 .grid_dim = dim3(ceil_div(mn, block_mn) * ceil_div(sf_k, block_sf_k), num_sf_batches, 1),
                 .block_dim = dim3(num_threads, 1, 1),
             },
-            batched_sf.data_ptr(), out.data_ptr(), static_cast<uint32_t>(mn),
+            in_sf.data_ptr(), out.data_ptr(), static_cast<uint32_t>(mn),
             use_psum_layout ? psum_layout->data_ptr() : nullptr, static_cast<uint32_t>(m_alignment)
         );
     } else {
         DG_HOST_ASSERT(not use_psum_layout);
-        if (mn % 4 != 0 or num_sf_batches > 1)
+        if (mn % 4 != 0 or num_sf_batches > 1 or not is_data_ptr_aligned(batched_sf, 16))
             return get_mn_major_tma_aligned_packed_ue8m0_tensor_torch(sf);
         DG_HOST_ASSERT(batched_sf.stride(1) == 1 and batched_sf.stride(2) == mn);
 
@@ -256,6 +273,9 @@ static torch::Tensor get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(cons
 
     const auto out = torch::empty({packed_sf_k, mn}, at::TensorOptions().device(sf.device()).dtype(torch::kInt));
 
+    // Copy misaligned SFs, as the kernel loads `uint4`
+    const auto in_sf = is_data_ptr_aligned(sf, 16) ? sf : sf.clone();
+
     constexpr int block_mn = 128;
     constexpr int block_packed_sf_k = 16;
     constexpr int num_threads = 512;
@@ -271,7 +291,7 @@ static torch::Tensor get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(cons
         .use_psum_layout = use_psum_layout,
         .block_mn = block_mn,
         .block_packed_sf_k = block_packed_sf_k,
-        .sf = sf.data_ptr(),
+        .sf = in_sf.data_ptr(),
         .out = out.data_ptr(),
         .grouped_layout = grouped_layout.data_ptr(),
         .options = {
