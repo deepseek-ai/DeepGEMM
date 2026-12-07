@@ -21,6 +21,22 @@
 
 namespace deep_gemm {
 
+// Effective (16-aligned) M of the current block. Masked swap-AB with BLOCK_M = 256 trims the last block of each group
+// to the rows that hold tokens, as the psum layout without zero padding already does: UMMA N, the epilogue stores and
+// the peer CTA's A offset follow it, while TMA boxes, `expect_tx` and the TMEM allocation stay at BLOCK_M.
+// NOTES: rows at and beyond `align(masked_m, 16)` of that block are no longer written; the masked API leaves every
+//        row at or beyond `masked_m` unspecified. Other BLOCK_M values keep full blocks (no measured benefit yet).
+template <GemmType kGemmType, bool kSwapAB, uint32_t BLOCK_M, typename scheduler_t>
+CUTLASS_DEVICE uint32_t get_effective_m_in_block(const scheduler_t& scheduler, const uint32_t& m_block_idx) {
+    if constexpr (kGemmType == GemmType::MGroupedMasked and kSwapAB and BLOCK_M == 256) {
+        // The scheduler only returns blocks starting below `masked_m`, so the count is in [1, masked_m]
+        const auto num_valid_rows = static_cast<uint32_t>(scheduler.grouped_layout[scheduler.current_group_idx]) - m_block_idx * BLOCK_M;
+        return math::align(cute::min(num_valid_rows, BLOCK_M), 16u);
+    } else {
+        return scheduler.get_aligned_effective_m_in_block(m_block_idx);
+    }
+}
+
 template <cute::UMMA::Major kMajorA, cute::UMMA::Major kMajorB,
           uint32_t kGranKA, uint32_t kGranKB, uint32_t kKAlignment,
           uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
@@ -217,7 +233,7 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
         // Persistently schedule over blocks
         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
             // Use dynamic load block M, when swap-AB is enabled
-            const auto load_block_m = kSwapAB ? scheduler.get_aligned_effective_m_in_block(m_block_idx) / kNumMulticast : LOAD_BLOCK_M;
+            const auto load_block_m = kSwapAB ? get_effective_m_in_block<kGemmType, kSwapAB, BLOCK_M>(scheduler, m_block_idx) / kNumMulticast : LOAD_BLOCK_M;
 
             // For k-grouped layout, the number of block K is variable
             const auto num_total_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
@@ -350,7 +366,7 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
 
             // Dynamic update of UMMA N based on effective M, when swap-AB is enabled
             if constexpr (kSwapAB) {
-                uint32_t umma_n = scheduler.get_aligned_effective_m_in_block(m_block_idx);
+                uint32_t umma_n = get_effective_m_in_block<kGemmType, kSwapAB, BLOCK_M>(scheduler, m_block_idx);
                 mma::sm100::update_instr_desc_with_umma_n(instr_desc, umma_n);
             }
 
@@ -527,7 +543,7 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
             const bool is_empty_group = is_k_grouped_contiguous(kGemmType) and scheduler.current_shape_k == 0;
 
             if constexpr (kSwapAB) {
-                const auto effective_m = scheduler.get_aligned_effective_m_in_block(m_block_idx);
+                const auto effective_m = get_effective_m_in_block<kGemmType, kSwapAB, BLOCK_M>(scheduler, m_block_idx);
                 epilogue::sm100_store_cd_swap_ab<
                     BLOCK_M, BLOCK_N, STORE_BLOCK_M, STORE_BLOCK_N,
                     kSwizzleCDMode, kNumTMAStoreStages, kNumUMMAStoreThreads,
