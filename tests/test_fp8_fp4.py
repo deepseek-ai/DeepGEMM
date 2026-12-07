@@ -17,7 +17,7 @@ from utils import (
 )
 
 from generators import (
-    KernelType, QuantConfig, get_ue8m0_usage,
+    KernelType, MajorTypeAB, QuantConfig, get_ue8m0_usage, grouped_cast_fp8_fp4_with_major,
     enumerate_normal, enumerate_m_grouped_contiguous, enumerate_m_grouped_masked, enumerate_k_grouped_contiguous,
     enumerate_k_grouped_contiguous_test_variants,
     generate_normal, generate_m_grouped_contiguous, generate_m_grouped_masked, generate_k_grouped_contiguous,
@@ -271,6 +271,66 @@ def test_m_grouped_gemm_masked() -> None:
     print()
 
 
+def test_m_grouped_gemm_masked_partial_last_block() -> None:
+    print('Testing m-grouped masked GEMM partial last M blocks:')
+    if get_arch_major() != 10:
+        print(' > Skipped (SM100 only)\n')
+        return
+
+    # SM100 masked FP8/FP4 GEMMs with BLOCK_M = 256 only multiply and store the 16-aligned token rows of a group's
+    # last M block; its other rows are unspecified, like every row at or beyond `masked_m`. So valid rows must match
+    # the reference, be deterministic and stay bitwise equal to the BLOCK_M = 128 kernel at every trimming boundary,
+    # and no row after a group's last M block may be written
+    n, k, max_m = 4096, 2048, 768
+    masked_m_lists = (
+        # Empty and single-row groups, 16-row boundaries within a partial block, and a full block
+        [0, 1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 240, 241, 255, 256],
+        # Two and three blocks per group, with partial and full last blocks
+        [257, 271, 272, 273, 383, 384, 496, 497, 511, 512, 513, 640, 752, 767, 768],
+        # Imbalanced: empty groups next to full ones
+        [768, 0, 512, 1, 0, 241, 640, 16, 0, 0, 255, 384, 17, 0, 768],
+    )
+    sentinel = -12345  # Int16 bits of a finite BF16 value, filled into `d` to detect written rows
+    old_alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    for quant_config in QuantConfig.get_list_from_dtype(torch.float8_e4m3fn):
+        recipe, recipe_a, recipe_b = quant_config.get_recipes()
+        for masked_m_list in masked_m_lists:
+            num_groups = len(masked_m_list)
+            a_bf16 = torch.randn((num_groups, max_m, k), device='cuda', dtype=torch.bfloat16)
+            b_bf16 = torch.randn((num_groups, n, k), device='cuda', dtype=torch.bfloat16)
+            ref_d = torch.einsum('gmk,gnk->gmn', a_bf16, b_bf16)
+            a = grouped_cast_fp8_fp4_with_major(a_bf16, MajorTypeAB.KMajor, quant_config.gran_k_a, quant_config.is_fp4_a, True)
+            b = grouped_cast_fp8_fp4_with_major(b_bf16, MajorTypeAB.KMajor, quant_config.gran_k_b, quant_config.is_fp4_b, True,
+                                                use_block_cast_for_fp8=True)
+            for j, m in enumerate(masked_m_list):
+                a[1][j, m:] = 0
+            masked_m = torch.tensor(masked_m_list, device='cuda', dtype=torch.int)
+            row = torch.arange(max_m, device='cuda')[None, :]
+            valid_mask = row < masked_m[:, None]
+            case = f'{quant_config.gran_k_a=}, {quant_config.gran_k_b=}, {masked_m_list=}'
+
+            outputs = {}
+            for alignment in (128, 256):
+                deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+                not_written = row >= (masked_m[:, None] + alignment - 1) // alignment * alignment
+                for i in range(3):
+                    d = torch.empty((num_groups, max_m, n), device='cuda', dtype=torch.bfloat16)
+                    d.view(torch.int16).fill_(sentinel)
+                    deep_gemm.m_grouped_fp8_fp4_gemm_nt_masked(a, b, d, masked_m, max_m,
+                                                               recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b)
+                    assert_check(bool((d.view(torch.int16)[not_written] == sentinel).all()),
+                                 f'{case}, {alignment=}: rows after the last M block written')
+                    if i == 0:
+                        outputs[alignment] = d[valid_mask]
+                    else:
+                        assert_check(torch.equal(d[valid_mask], outputs[alignment]), f'{case}, {alignment=}: non-deterministic')
+            diff = calc_diff(outputs[256], ref_d[valid_mask])
+            assert_check(diff < quant_config.max_diff(), f'{case}: {diff=:.5f}')
+            assert_check(torch.equal(outputs[128], outputs[256]), f'{case}: BLOCK_M 128/256 results differ')
+    deep_gemm.set_mk_alignment_for_contiguous_layout(old_alignment)
+    print(' > Passed\n')
+
+
 def test_k_grouped_gemm_contiguous() -> None:
     print('Testing k-grouped GEMM:')
 
@@ -447,4 +507,5 @@ if __name__ == '__main__':
     test_gemm()
     test_m_grouped_gemm_contiguous()
     test_m_grouped_gemm_masked()
+    test_m_grouped_gemm_masked_partial_last_block()
     test_k_grouped_gemm_contiguous()
