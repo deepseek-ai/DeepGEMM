@@ -154,6 +154,45 @@ def test_k_grouped_psum_sf_layout_kernels() -> None:
     print()
 
 
+def test_misaligned_sf_layout_kernels() -> None:
+    print('Testing SF layout kernels with misaligned inputs:')
+
+    # Contiguous views whose `data_ptr()` is not aligned to the kernels' vectorized loads
+    def make_sf(shape: tuple, offset: int) -> torch.Tensor:
+        numel = 1
+        for s in shape:
+            numel *= s
+        buf = ceil_to_ue8m0(torch.rand((offset + numel, ), dtype=torch.float, device='cuda') + 0.5)
+        return buf[offset:].view(shape)
+
+    for offset in (1, 2, 3):
+        for num_groups in (1, 2):
+            for mn, sf_k in ((1, 128), (64, 2), (64, 3), (64, 32), (65, 3), (64, 86), (64, 128), (64, 130), (64, 131)):
+                sf = make_sf((mn, sf_k) if num_groups == 1 else (num_groups, mn, sf_k), offset)
+                assert sf.is_contiguous() and sf.data_ptr() % 16 != 0
+                assert_check(torch.equal(get_mn_major_tma_aligned_tensor(sf), sf), f'{offset=}, {num_groups=}, {mn=}, {sf_k=}')
+                assert_check(torch.equal(get_mn_major_tma_aligned_packed_ue8m0_tensor(sf),
+                                         get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(sf)), f'{offset=}, {num_groups=}, {mn=}, {sf_k=}')
+
+        # MN-major input
+        for mn, sf_k in ((64, 8), (128, 3)):
+            sf = make_sf((sf_k, mn), offset).T
+            assert_check(torch.equal(get_mn_major_tma_aligned_packed_ue8m0_tensor(sf),
+                                     get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(sf)), f'{offset=}, {mn=}, {sf_k=}')
+
+        # K-grouped input
+        if get_arch_major() == 10:
+            mn, gran_k, k_alignment, ks_cpu = 64, 128, 128, [256, 384, 128]
+            sf_ks = [k // gran_k for k in ks_cpu]
+            sf = make_sf((sum(sf_ks), mn), offset)
+            grouped_layout = torch.tensor(ks_cpu, dtype=torch.int, device='cuda')
+            packed_sf = get_k_grouped_mn_major_tma_aligned_packed_ue8m0_tensor(sf, grouped_layout, ks_cpu, gran_k, k_alignment)
+            ref_packed_sf = torch.cat([get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(group_sf.T).T for group_sf in sf.split(sf_ks)])
+            assert_check(torch.equal(packed_sf, ref_packed_sf), f'{offset=}')
+    print(' > Passed')
+    print()
+
+
 if __name__ == '__main__':
     torch.manual_seed(1)
     random.seed(1)
@@ -161,3 +200,4 @@ if __name__ == '__main__':
     test_sf_layout_kernels()
     test_k_grouped_sf_layout_kernels()
     test_k_grouped_psum_sf_layout_kernels()
+    test_misaligned_sf_layout_kernels()
