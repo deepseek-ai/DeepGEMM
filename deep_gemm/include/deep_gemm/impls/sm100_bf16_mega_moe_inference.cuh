@@ -987,7 +987,7 @@ sm100_bf16_mega_moe_inference_impl(
                 }
 
                 // Unified L1 epilogue: SwiGLU in-place using granularity 8 interleaved weights
-                // With `SM100_TMEM_LOAD_16dp256b1x`, gate/up pairs are:
+                // With `SM100_TMEM_LOAD_16dp256b{1,2,4}x`, gate/up pairs per atom are:
                 //   (values[0], values[2]), (values[1], values[3]),
                 //   (values[4], values[6]), (values[5], values[7])
 
@@ -1003,7 +1003,10 @@ sm100_bf16_mega_moe_inference_impl(
                         break;
                     }
 
-                    // Iterate all atoms in the store block
+                    // Iterate all atoms in the store block (batch TMEM loads by 4x/2x while preserving STSM_T layout)
+                    constexpr uint32_t kLoadBatch = (kNumAtomsPerStore % 4 == 0) ? 4 :
+                                                    (kNumAtomsPerStore % 2 == 0) ? 2 : 1;
+                    uint4 raw_values[kLoadBatch][2];
                     nv_bfloat162 bf16x2_output[kNumAtomsPerStore * 2];
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
@@ -1024,14 +1027,28 @@ sm100_bf16_mega_moe_inference_impl(
                             ptx::exchange(stored_cached_weight, (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
                         };
 
-                        // Load from TMEM
-                        uint32_t tmem_addr = accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M;
-                        uint32_t values[ATOM_M];
-                        cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
-                                                               values[0], values[1], values[2], values[3]);
-                        cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
-                                                               values[4], values[5], values[6], values[7]);
-                        cutlass::arch::fence_view_async_tmem_load();
+                        // Load `kLoadBatch` atoms from TMEM at once, then consume them in order
+                        if (i % kLoadBatch == 0) {
+                            const uint32_t tmem_addr = accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M;
+                            #pragma unroll
+                            for (uint32_t half_idx = 0; half_idx < 2; ++ half_idx) {
+                                if constexpr (kLoadBatch == 4) {
+                                    cute::SM100_TMEM_LOAD_16dp256b4x::copy(tmem_addr | (half_idx << 20),
+                                        raw_values[0][half_idx].x, raw_values[0][half_idx].y, raw_values[0][half_idx].z, raw_values[0][half_idx].w,
+                                        raw_values[1][half_idx].x, raw_values[1][half_idx].y, raw_values[1][half_idx].z, raw_values[1][half_idx].w,
+                                        raw_values[2][half_idx].x, raw_values[2][half_idx].y, raw_values[2][half_idx].z, raw_values[2][half_idx].w,
+                                        raw_values[3][half_idx].x, raw_values[3][half_idx].y, raw_values[3][half_idx].z, raw_values[3][half_idx].w);
+                                } else if constexpr (kLoadBatch == 2) {
+                                    cute::SM100_TMEM_LOAD_16dp256b2x::copy(tmem_addr | (half_idx << 20),
+                                        raw_values[0][half_idx].x, raw_values[0][half_idx].y, raw_values[0][half_idx].z, raw_values[0][half_idx].w,
+                                        raw_values[1][half_idx].x, raw_values[1][half_idx].y, raw_values[1][half_idx].z, raw_values[1][half_idx].w);
+                                } else {
+                                    cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | (half_idx << 20),
+                                        raw_values[0][half_idx].x, raw_values[0][half_idx].y, raw_values[0][half_idx].z, raw_values[0][half_idx].w);
+                                }
+                            }
+                            cutlass::arch::fence_view_async_tmem_load();
+                        }
 
                         // Signal tensor memory consumed on the last atom
                         if (j == WG_BLOCK_M / ATOM_M - 1) {
@@ -1041,7 +1058,7 @@ sm100_bf16_mega_moe_inference_impl(
 
                         // Apply SwiGLU: silu(gate) * up
                         // Gate/up pairs: (0, 2), (1, 3), (4, 6), (5, 7)
-                        auto fp32_values = reinterpret_cast<float*>(values);
+                        const auto fp32_values = reinterpret_cast<const float*>(raw_values[i % kLoadBatch]);
                         #pragma unroll
                         for (uint32_t k = 0; k < 2; ++ k) {
                             auto bf16_gate = __float22bfloat162_rn(make_float2(fp32_values[k * 4], fp32_values[k * 4 + 1]));
@@ -1159,17 +1176,28 @@ sm100_bf16_mega_moe_inference_impl(
                     }
                     __syncwarp();
 
+                    constexpr uint32_t kNumL2Atoms = STORE_BLOCK_M / ATOM_M;
+                    uint4 raw_values[2][2];
                     #pragma unroll
-                    for (uint32_t i = 0; i < STORE_BLOCK_M / ATOM_M; ++ i) {
-                        // Load from TMEM using .16x256b shape to satisfy STSM layout requirements
-                        // Start from lane index 0 and 16
-                        uint32_t tmem_addr = accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
-                        uint32_t values[ATOM_M];
-                        cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
-                                                               values[0], values[1], values[2], values[3]);
-                        cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
-                                                               values[4], values[5], values[6], values[7]);
-                        cutlass::arch::fence_view_async_tmem_load();
+                    for (uint32_t i = 0; i < kNumL2Atoms; ++ i) {
+                        // Load two atoms from TMEM using .16x256b shape to satisfy STSM layout requirements
+                        if (i % 2 == 0) {
+                            const uint32_t tmem_addr = accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
+                            #pragma unroll
+                            for (uint32_t half_idx = 0; half_idx < 2; ++ half_idx) {
+                                auto& values = raw_values[0][half_idx];
+                                if (i + 1 < kNumL2Atoms) {
+                                    auto& next_values = raw_values[1][half_idx];
+                                    cute::SM100_TMEM_LOAD_16dp256b2x::copy(tmem_addr | (half_idx << 20),
+                                        values.x, values.y, values.z, values.w,
+                                        next_values.x, next_values.y, next_values.z, next_values.w);
+                                } else {
+                                    cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | (half_idx << 20),
+                                        values.x, values.y, values.z, values.w);
+                                }
+                            }
+                            cutlass::arch::fence_view_async_tmem_load();
+                        }
 
                         // Wait shared memory release from previous NVLink store
                         // NOTES: skip for the first store block since the prior full barrier already ensures completion
@@ -1177,7 +1205,7 @@ sm100_bf16_mega_moe_inference_impl(
                             ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
 
                         // Signal tensor memory consumed
-                        if (s == WG_BLOCK_M / STORE_BLOCK_M - 1 and i == STORE_BLOCK_M / ATOM_M - 1) {
+                        if (s == WG_BLOCK_M / STORE_BLOCK_M - 1 and i == kNumL2Atoms - 1) {
                             ptx::tcgen05_before_thread_sync();
                             shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
                         }
@@ -1191,11 +1219,13 @@ sm100_bf16_mega_moe_inference_impl(
                             i * ATOM_M * (kSwizzleCDMode / sizeof(d_dtype_t)) +
                             row * ((kNumBankGroupBytes * 8) / sizeof(d_dtype_t)) +
                             (col ^ row) * (kNumBankGroupBytes / sizeof(d_dtype_t));
+                        const auto& lo = raw_values[i % 2][0];
+                        const auto& hi = raw_values[i % 2][1];
                         ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
-                            math::cast_into_bf16_and_pack(values[0], values[1]),
-                            math::cast_into_bf16_and_pack(values[2], values[3]),
-                            math::cast_into_bf16_and_pack(values[4], values[5]),
-                            math::cast_into_bf16_and_pack(values[6], values[7]),
+                            math::cast_into_bf16_and_pack(lo.x, lo.y),
+                            math::cast_into_bf16_and_pack(lo.z, lo.w),
+                            math::cast_into_bf16_and_pack(hi.x, hi.y),
+                            math::cast_into_bf16_and_pack(hi.z, hi.w),
                             smem_ptr
                         );
                     }
