@@ -89,11 +89,56 @@ def test_cast_back_from_fp8_1d_and_2d_sf():
     assert res_2d.shape == (2, 128)
     assert torch.allclose(res_2d, torch.full((2, 128), 2.0))
 
-    # 1D sf (e.g. per-channel or single row flattened)
+    # 1D per-group sf (single group broadcast across rows)
     sf_1d = torch.full((1,), 3.0, dtype=torch.float32)
     res_1d = cast_back_from_fp8(x_fp8, sf_1d, gran_k=128)
     assert res_1d.shape == (2, 128)
     assert torch.allclose(res_1d, torch.full((2, 128), 3.0))
+
+    # 1D per-key sf for 3 x 128 KV rows must scale each row independently, not as K-group 0
+    kv_fp8 = torch.ones(3, 128, dtype=torch.float32).to(torch.float8_e4m3fn)
+    kv_sf_1d = torch.tensor([128.0, 512.0, 2048.0], dtype=torch.float32)
+    res_kv_1d = cast_back_from_fp8(kv_fp8, kv_sf_1d, gran_k=128)
+    expected_kv = kv_sf_1d.unsqueeze(1).expand(3, 128)
+    assert torch.allclose(res_kv_1d, expected_kv)
+
+    # Explicit [3, 1] per-key layout matches 1D per-key layout
+    res_kv_2d = cast_back_from_fp8(kv_fp8, kv_sf_1d.unsqueeze(1), gran_k=128)
+    assert torch.allclose(res_kv_2d, expected_kv)
+
+    # 1D per-key sf when n > gran_k
+    kv_wide_fp8 = torch.ones(3, 256, dtype=torch.float32).to(torch.float8_e4m3fn)
+    res_kv_wide = cast_back_from_fp8(kv_wide_fp8, kv_sf_1d, gran_k=128)
+    assert torch.allclose(res_kv_wide, kv_sf_1d.unsqueeze(1).expand(3, 256))
+
+    # 1D per-group sf when n > gran_k and m != num_groups
+    sf_group_1d = torch.tensor([2.0, 4.0], dtype=torch.float32)
+    res_group_1d = cast_back_from_fp8(kv_wide_fp8, sf_group_1d, gran_k=128)
+    expected_group = torch.cat([torch.full((3, 128), 2.0), torch.full((3, 128), 4.0)], dim=1)
+    assert torch.allclose(res_group_1d, expected_group)
+
+    # Ambiguous 1D scale shape (m == num_groups > 1) must raise ValueError
+    x_ambig = torch.ones(2, 256, dtype=torch.float32).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="Ambiguous 1-D scale shape"):
+        cast_back_from_fp8(x_ambig, sf_group_1d, gran_k=128)
+
+
+def test_cast_back_from_fp4_1d_per_key_and_packed_per_group():
+    # Packed fp4 code 2 corresponds to +1.0 in _dequantize_from_fp4_e2m1
+    packed = torch.full((3, 64), 0x22, dtype=torch.int8)
+    sf_1d = torch.tensor([128.0, 512.0, 2048.0], dtype=torch.float32)
+    res_kv_1d = cast_back_from_fp4(packed, sf_1d, gran_k=128)
+    assert torch.allclose(res_kv_1d, sf_1d.unsqueeze(1).expand(3, 128))
+    res_kv_2d = cast_back_from_fp4(packed, sf_1d.unsqueeze(1), gran_k=128)
+    assert torch.allclose(res_kv_2d, sf_1d.unsqueeze(1).expand(3, 128))
+
+    # 1D packed UE8M0 per-group layout (1 int32 packs 4 groups of 32 = 128 cols)
+    packed_sf_1d = pack_ue8m0_to_int(torch.tensor([1.0, 2.0, 4.0, 8.0], dtype=torch.float32))
+    res_packed_1d = cast_back_from_fp4(packed, packed_sf_1d, gran_k=32, use_packed_ue8m0=True)
+    expected_packed = torch.cat(
+        [torch.full((3, 32), val) for val in (1.0, 2.0, 4.0, 8.0)], dim=1
+    )
+    assert torch.allclose(res_packed_1d, expected_packed)
 
 
 def test_localize_zero_dim_assert():
