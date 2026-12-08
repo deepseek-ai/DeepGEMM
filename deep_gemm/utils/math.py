@@ -18,9 +18,9 @@ def ceil_to_ue8m0(x: torch.Tensor):
 
 def pack_ue8m0_to_int(x: torch.Tensor):
     assert x.dtype == torch.float and x.size(-1) % 4 == 0
-    x_int = x.view(torch.int)
+    x_int = x.contiguous().view(torch.int)
     assert (x_int >= 0).all() and (x_int & 0x7fffff == 0).all()
-    return (x_int >> 23).to(torch.uint8).view(torch.int)
+    return (x_int >> 23).to(torch.uint8).contiguous().view(torch.int)
 
 
 def per_token_cast_to_fp8(x: torch.Tensor, use_ue8m0: bool, gran_k: int = 128,
@@ -78,7 +78,8 @@ def per_custom_dims_cast_to_fp8(x: torch.Tensor, dims: Tuple, use_ue8m0: bool) -
     sf = x_amax / 448.0
     sf = ceil_to_ue8m0(sf) if use_ue8m0 else sf
     x_scaled = (x * (1.0 / sf)).to(torch.float8_e4m3fn)
-    return x_scaled, sf.squeeze()
+    sf = sf.squeeze(dim=excluded_dims) if excluded_dims else sf
+    return x_scaled, sf
 
 
 def _quantize_to_fp4_e2m1(x: torch.Tensor) -> torch.Tensor:
@@ -149,28 +150,68 @@ def _dequantize_from_fp4_e2m1(x: torch.Tensor) -> torch.Tensor:
 
 
 def unpack_ue8m0_from_int(packed_sf: torch.Tensor) -> torch.Tensor:
-    return (packed_sf.view(torch.uint8).to(torch.int) << 23).view(torch.float)
+    return (packed_sf.contiguous().view(torch.uint8).to(torch.int) << 23).view(torch.float)
+
+
+def _prepare_cast_back_sf(sf: torch.Tensor, m: int, n: int, gran_k: int,
+                          use_packed_ue8m0: bool) -> torch.Tensor:
+    num_groups = ceil_div(n, gran_k)
+    if sf.dim() == 1:
+        if use_packed_ue8m0:
+            expected_packed_groups = ceil_div(num_groups, 4)
+            if sf.size(0) != expected_packed_groups:
+                raise ValueError(
+                    f'Invalid 1-D packed scale shape {tuple(sf.shape)} for tensor {(m, n)} '
+                    f'with gran_k={gran_k}; expected ({expected_packed_groups},)'
+                )
+            sf = sf.unsqueeze(0)
+        else:
+            is_per_key = sf.size(0) == m
+            is_per_group = sf.size(0) == num_groups
+            if is_per_key and is_per_group:
+                if m == 1:
+                    sf = sf.view(1, 1)
+                else:
+                    raise ValueError(
+                        f'Ambiguous 1-D scale shape {tuple(sf.shape)} for tensor {(m, n)} '
+                        f'with gran_k={gran_k}: matches both per-key ({m},) and per-group ({num_groups},); '
+                        f'pass an explicit 2-D scale tensor'
+                    )
+            elif is_per_key:
+                sf = sf.view(m, 1)
+            elif is_per_group:
+                sf = sf.view(1, num_groups)
+            else:
+                raise ValueError(
+                    f'Invalid 1-D scale shape {tuple(sf.shape)} for tensor {(m, n)} with gran_k={gran_k}'
+                )
+    assert sf.dim() == 2, f'Expected 1-D or 2-D scale tensor, got shape {tuple(sf.shape)}'
+    if use_packed_ue8m0:
+        sf = unpack_ue8m0_from_int(sf)
+    return sf
+
+
+def _apply_cast_back_sf(x_float: torch.Tensor, sf: torch.Tensor, gran_k: int) -> torch.Tensor:
+    if sf.size(1) == 1:
+        return x_float * sf
+    group_idx = torch.arange(x_float.size(1), device=x_float.device) // gran_k
+    return x_float * sf[:, group_idx]
 
 
 def cast_back_from_fp4(packed: torch.Tensor, sf: torch.Tensor, gran_k: int = 128,
                        use_packed_ue8m0: bool = False) -> torch.Tensor:
     m, n2 = packed.shape
     n = n2 * 2
-    if use_packed_ue8m0:
-        sf = unpack_ue8m0_from_int(sf)
+    sf = _prepare_cast_back_sf(sf, m, n, gran_k, use_packed_ue8m0)
     unpacked = torch.zeros((m, n), dtype=torch.int8, device=packed.device)
     unpacked[:, ::2] = packed & 0x0F
     unpacked[:, 1::2] = (packed >> 4) & 0x0F
     x_dequantized = _dequantize_from_fp4_e2m1(unpacked)
-    group_idx = torch.arange(n, device=packed.device) // gran_k
-    x_restored = x_dequantized * sf[:, group_idx]
-    return x_restored
+    return _apply_cast_back_sf(x_dequantized, sf, gran_k)
 
 
 def cast_back_from_fp8(x_fp8: torch.Tensor, sf: torch.Tensor, gran_k: int = 128,
                        use_packed_ue8m0: bool = False) -> torch.Tensor:
     m, n = x_fp8.shape
-    if use_packed_ue8m0:
-        sf = unpack_ue8m0_from_int(sf)
-    group_idx = torch.arange(n, device=x_fp8.device) // gran_k
-    return x_fp8.float() * sf[:, group_idx]
+    sf = _prepare_cast_back_sf(sf, m, n, gran_k, use_packed_ue8m0)
+    return _apply_cast_back_sf(x_fp8.float(), sf, gran_k)
