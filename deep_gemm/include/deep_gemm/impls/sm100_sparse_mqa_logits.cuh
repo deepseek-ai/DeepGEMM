@@ -338,11 +338,13 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
         while (true) {
             CUTE_TIE_DECL(q_pipeline.advance(), q_stage_idx, q_phase);
             smem.full_q_barriers[q_stage_idx].wait(q_phase);
+            ptx::tcgen05_after_thread_sync();
             if (ptx::ld_shared(&smem.q_blocks[q_stage_idx].num_q_tokens) == 0)
                 break;
             const uint32_t num_kv_splits = ptx::ld_shared(&smem.q_blocks[q_stage_idx].num_kv_splits);
             transpose_sf(smem.sf_q[q_stage_idx], kNumSFQ);
             cutlass::arch::fence_view_async_shared();
+            __syncwarp();
             if (cute::elect_one_sync()) {
                 mma::sm100::replace_smem_desc_addr(sf_desc, smem.sf_q[q_stage_idx]);
                 cute::SM100_UTCCP_4x32dp128bit_1cta::copy(sf_desc, kTmemStartColOfSFQ + q_stage_idx * kNumSFQCols);
@@ -353,8 +355,10 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
                 CUTE_TIE_DECL(kv_pipeline.advance(), kv_stage_idx, kv_phase);
                 // The copy warps only signal this after consuming the corresponding metadata.
                 smem.full_sf_copy_barriers[kv_stage_idx].wait(kv_phase);
+                ptx::tcgen05_after_thread_sync();
                 transpose_sf(smem.sf_kv[kv_stage_idx], SPLIT_KV);
                 cutlass::arch::fence_view_async_shared();
+                __syncwarp();
                 if (cute::elect_one_sync()) {
                     #pragma unroll
                     for (uint32_t sf_idx = 0; sf_idx < SPLIT_KV; sf_idx += kNumUTCCPAlignedElems) {
