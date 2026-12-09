@@ -131,14 +131,12 @@ def transpose_packed_fp4(a: torch.Tensor) -> torch.Tensor:
     m, n2 = a.shape
     n = n2 * 2
     assert (m % 2) == 0
-    lo = a & 0x0F
-    hi = (a >> 4) & 0x0F
-    codes = torch.empty((m, n), device=a.device, dtype=torch.int8)
-    codes[:, 0::2], codes[:, 1::2] = lo, hi
-    codes_t = codes.transpose(0, 1).contiguous()
-    codes2 = codes_t.view(n, m // 2, 2)
-    out = (codes2[:, :, 0] & 0x0F) | ((codes2[:, :, 1] & 0x0F) << 4)
-    return out.contiguous()
+    # Each pair of input rows becomes the low and high nibbles of an output byte.
+    rows = a.view(torch.uint8).transpose(0, 1)
+    even_rows, odd_rows = rows[:, 0::2], rows[:, 1::2]
+    even_cols = (even_rows & 0x0F) | (odd_rows << 4)
+    odd_cols = (even_rows >> 4) | (odd_rows & 0xF0)
+    return torch.stack((even_cols, odd_cols), dim=1).view(n, m // 2).view(torch.int8)
 
 
 def _dequantize_from_fp4_e2m1(x: torch.Tensor) -> torch.Tensor:
