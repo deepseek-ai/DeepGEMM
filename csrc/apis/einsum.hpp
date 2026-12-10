@@ -44,7 +44,8 @@ static void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const tor
 
     const auto [s , m, k ] = get_shape<3>(a);
     const auto [s_, n, k_] = get_shape<3>(b);
-    DG_HOST_ASSERT(s == s_ and k == k_);
+    const auto [m_, n_] = get_shape<2>(d);
+    DG_HOST_ASSERT(s == s_ and k == k_ and m == m_ and n == n_);
 
     // Dispatch implementation
     const auto arch_major = jit->device.get_arch_major();
