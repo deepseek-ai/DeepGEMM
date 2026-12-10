@@ -40,6 +40,9 @@ public:
 
     // The SFD this epilogue quantizes into, if any (an empty problem zeroes it)
     virtual std::optional<torch::Tensor> output_sfd() const { return std::nullopt; }
+
+    // Zero epilogue-owned scalar outputs on empty-problem early returns
+    virtual void clear_outputs() const {}
 };
 
 class IdentityEpilogue final: public EpilogueClass {
@@ -117,6 +120,11 @@ public:
     }
 
     std::optional<torch::Tensor> output_sfd() const override { return sfd; }
+
+    void clear_outputs() const override {
+        if (clamped_count.has_value())
+            clamped_count->zero_();
+    }
 };
 
 class BiasEpilogue final: public EpilogueClass {
