@@ -17,10 +17,14 @@ namespace deep_gemm::gemm {
 static bool early_return(const int& m, const int &n, const int& k,
                          const torch::Tensor& d, const std::optional<torch::Tensor>& c,
                          const std::optional<torch::Tensor>& sfd = std::nullopt,
-                         const bool& allow_bias = false) {
+                         const bool& allow_bias = false,
+                         const std::shared_ptr<EpilogueClass>& epilogue_class = nullptr) {
     // Do nothing if the problem is empty
-    if (m == 0 or n == 0)
+    if (m == 0 or n == 0) {
+        if (epilogue_class != nullptr)
+            epilogue_class->clear_outputs();
         return true;
+    }
 
     // Checks
     // NOTES: quantized D never accumulates
@@ -44,6 +48,8 @@ static bool early_return(const int& m, const int &n, const int& k,
         // A zero D dequantizes to zero regardless of the SF content
         if (sfd.has_value())
             sfd->zero_();
+        if (epilogue_class != nullptr)
+            epilogue_class->clear_outputs();
         return true;
     }
 
@@ -358,7 +364,7 @@ static void k_grouped_fp8_gemm_tn_contiguous(const std::pair<torch::Tensor, torc
 
     // Early return for trivial cases
     const auto resolved_epilogue_class = resolve_epilogue_class(epilogue_class, c, d);
-    if (early_return(m, n, sum_k, d, c, resolved_epilogue_class->output_sfd()))
+    if (early_return(m, n, sum_k, d, c, resolved_epilogue_class->output_sfd(), false, resolved_epilogue_class))
         return;
 
     // Dispatch implementation
@@ -474,7 +480,7 @@ static void k_grouped_fp4_gemm_nt_contiguous(const std::pair<torch::Tensor, torc
 
     // Early return for trivial cases
     const auto resolved_epilogue_class = resolve_epilogue_class(epilogue_class, c, d);
-    if (early_return(m, n, sum_k, d, c, resolved_epilogue_class->output_sfd()))
+    if (early_return(m, n, sum_k, d, c, resolved_epilogue_class->output_sfd(), false, resolved_epilogue_class))
         return;
 
     // Transform SF with padding

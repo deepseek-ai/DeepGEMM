@@ -227,8 +227,11 @@ static void fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
     }
 
     // Early return for trivial cases
-    if (batch_size == 0 or gemm::early_return(m, n, k, d_tensor, c, sfd))
+    if (batch_size == 0 or gemm::early_return(m, n, k, d_tensor, c, sfd, false, merged_epilogue_class)) {
+        if (batch_size == 0 and merged_epilogue_class != nullptr)
+            merged_epilogue_class->clear_outputs();
         return;
+    }
 
     // Transform scaling factors
     const auto [transformed_sfa, transformed_sfb, gran_k_a, gran_k_b] = layout::transform_sf_pair_into_required_layout(
