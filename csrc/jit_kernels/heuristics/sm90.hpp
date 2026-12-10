@@ -66,54 +66,57 @@ struct SM90ArchSpec {
             // Not supported
             (desc.gemm_type == GemmType::Batched);
 
-        // Enumerate all candidates
+        // Validate each tile once. Storage and pipeline constraints are independent of the cluster.
         std::vector<Layout> candidates;
-        for (int cluster_m = 1; cluster_m <= (disable_multicast ? 1 : 2); ++ cluster_m) {
-            for (int cluster_n = 1; cluster_n <= (disable_multicast ? 1 : 2); ++ cluster_n) {
-                // We only support cluster 2
-                if (cluster_m * cluster_n > 2)
+        candidates.reserve(block_m_candidates.size() * block_n_candidates.size() * (disable_multicast ? 1 : 3));
+        for (int block_m: block_m_candidates) {
+            for (int block_n: block_n_candidates) {
+                // 1D2D kernel unroll requirement
+                if (desc.kernel_type == KernelType::Kernel1D2D and block_n > block_k and (block_n % (block_n - block_k) != 0 and block_k % (block_n - block_k) != 0))
                     continue;
 
-                // SM count must be divisible
-                if (desc.num_sms % (cluster_m * cluster_n) != 0)
+                // The block sizes cannot be too large (for enough registers), so at least one dim less than 128
+                if (block_m > 128 and block_n > 128)
                     continue;
 
-                for (int block_m: block_m_candidates) {
-                    for (int block_n: block_n_candidates) {
-                        // 1D2D kernel unroll requirement
-                        if (desc.kernel_type == KernelType::Kernel1D2D and block_n > block_k and (block_n % (block_n - block_k) != 0 and block_k % (block_n - block_k) != 0))
-                            continue;
+                const auto layout = Layout{0, block_m, block_n, block_k, 1, 1};
+                const auto storage_config = get_storage_config(desc, layout);
 
-                        // Multicast legality for masked layout
-                        // TODO: add some comments about it
-                        if ((desc.gemm_type == GemmType::MGroupedMasked or desc.gemm_type == GemmType::MGroupedContiguousWithPsumLayout) and
-                            ceil_div(desc.n, block_n) % (cluster_m * cluster_n) != 0)
-                            continue;
+                // Make sure swizzling is large enough (32B's performance is low)
+                if (storage_config.swizzle_a_mode % 64 != 0 or storage_config.swizzle_b_mode % 64 != 0)
+                    continue;
 
-                        // The block sizes cannot be too large (for enough registers), so at least one dim less than 128
-                        if (block_m > 128 and block_n > 128)
-                            continue;
+                // To hide TMA latency, the stage count should be at least 3; for small matrices, at least 4
+                const int num_stages = get_pipeline_config(desc, layout, storage_config).num_stages;
+                if (num_stages < 3 or (block_m * block_n < 128 * 192 and num_stages < 4))
+                    continue;
 
-                        // Calculate swizzling
-                        const auto layout = Layout{0, block_m, block_n, block_k, cluster_m, cluster_n};
-                        const auto storage_config = get_storage_config(desc, layout);
-
-                        // Make sure swizzling is large enough (32B's performance is low)
-                        if (storage_config.swizzle_a_mode % 64 != 0 or storage_config.swizzle_b_mode % 64 != 0)
-                            continue;
-                        
-                        // To hide TMA latency, the stage count should be at least 3; for small matrices, at least 4
-                        int num_stages = get_pipeline_config(desc, layout, storage_config).num_stages;
-                        if (num_stages < 3 or (block_m * block_n < 128 * 192 and num_stages < 4))
-                            continue;
-
-                        candidates.push_back(layout);
-                    }
-                }
+                candidates.push_back(layout);
             }
         }
-
         DG_HOST_ASSERT(not candidates.empty());
+        if (disable_multicast or desc.num_sms % 2 != 0)
+            return candidates;
+
+        // Preserve enumeration order for equal-cost candidates.
+        const auto num_unclustered = candidates.size();
+        for (const bool multicast_on_a : {true, false}) {
+            for (size_t i = 0; i < num_unclustered; ++ i) {
+                auto layout = candidates[i];
+
+                // The scorer always ranks these layouts below the unclustered tile.
+                if (get_num_blocks(desc, layout) <= desc.num_sms)
+                    continue;
+
+                if ((desc.gemm_type == GemmType::MGroupedMasked or desc.gemm_type == GemmType::MGroupedContiguousWithPsumLayout) and
+                    ceil_div(desc.n, layout.block_n) % 2 != 0)
+                    continue;
+
+                layout.cluster_n = multicast_on_a ? 2 : 1;
+                layout.cluster_m = multicast_on_a ? 1 : 2;
+                candidates.push_back(layout);
+            }
+        }
         return candidates;
     }
 
@@ -199,11 +202,14 @@ struct SM90ArchSpec {
         };
     }
 
+    static int get_num_blocks(const GemmDesc& desc, const Layout& layout) {
+        return ceil_div(desc.get_expected_m(), layout.block_m) *
+               ceil_div(desc.get_expected_n(), layout.block_n) *
+               desc.get_expected_num_groups();
+    }
+
     static LayoutInfo get_layout_info(const GemmDesc& desc, const Layout& layout) {
-        const auto num_blocks =
-            ceil_div(desc.get_expected_m(), layout.block_m) *
-            ceil_div(desc.get_expected_n(), layout.block_n) *
-            desc.get_expected_num_groups();
+        const auto num_blocks = get_num_blocks(desc, layout);
         const auto num_waves = ceil_div(num_blocks, desc.num_sms);
         const auto num_last_blocks = num_blocks % desc.num_sms;
         const auto last_wave_util = num_last_blocks == 0 ? desc.num_sms : num_last_blocks;
