@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <format>
 #include <torch/python.h>
@@ -24,6 +25,9 @@ static void sm90_bmn_bnk_mn_gemm(const torch::Tensor &a,
     DG_HOST_ASSERT(k % block_k == 0);
     DG_HOST_ASSERT(m % 64 == 0 and n % 64 == 0);
     DG_HOST_ASSERT(static_cast<int64_t>(s) * static_cast<int64_t>(std::max(m, n)) <= std::numeric_limits<int>::max());
+    const auto d_addr = reinterpret_cast<std::uintptr_t>(d.data_ptr());
+    DG_HOST_ASSERT(d_addr % sizeof(float) == 0);
+    const bool use_vec_atomic = (d_addr % sizeof(float2) == 0);
 
     const int swizzle_ab_mode = get_swizzle_mode(block_k, static_cast<int>(a.element_size()));
     DG_HOST_ASSERT(swizzle_ab_mode == 128);
@@ -76,7 +80,8 @@ static void __instantiate_kernel() {{
         {}, {}, {},
         {},
         {},
-        {}, {}
+        {}, {},
+        {}
     >);
 }};
 )",
@@ -84,7 +89,8 @@ static void __instantiate_kernel() {{
         block_m, block_n, block_k,
         split_factor,
         num_stages,
-        num_tma_threads, num_math_threads));
+        num_tma_threads, num_math_threads,
+        use_vec_atomic ? "true" : "false"));
 
     // Launch
     jit->launch(

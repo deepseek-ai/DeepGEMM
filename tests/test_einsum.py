@@ -39,6 +39,17 @@ def test_bmk_bnk_mn() -> None:
                     f'{t * 1e6:4.0f} us | '
                     f'{2 * s * m * n * k / t / 1e12:4.0f} TFLOPS | '
                     f'{(count_bytes(a, b) + (d.numel() * 4)) / 1e9 / t:4.0f} GB/s')
+
+    # Verify misaligned 4-byte-aligned fp32 output slices (d.data_ptr() % 8 == 4)
+    s, m, n, k = 129, 128, 256, 128
+    a = torch.randn((s, m, k), dtype=torch.bfloat16, device='cuda')
+    b = torch.randn((s, n, k), dtype=torch.bfloat16, device='cuda')
+    for off in (0, 1, 2, 3):
+        buf = torch.randn(m * n + 4, dtype=torch.float, device='cuda')
+        d = buf[off:off + m * n].view(m, n)
+        ref_d = d.clone() + torch.bmm(a.float(), b.float().mT).sum(0)
+        deep_gemm.einsum('bmk,bnk->mn', a, b, d, c=d)
+        assert_check(calc_diff(d, ref_d) < 1e-5)
     print()
 
 
