@@ -1,7 +1,5 @@
 #pragma once
 
-#include <pybind11/stl/filesystem.h>
-
 #include "../jit_kernels/heuristics/runtime.hpp"
 #include "../runtime/runtime.hpp"
 
@@ -10,25 +8,6 @@ namespace deep_gemm::config {
 static void register_apis(pybind11::module_& m) {
     m.def("init", [&](const std::string& library_root_path) {
         init_jit(library_root_path);
-    });
-    m.def("_should_preload_on_import", []() {
-        const deep_jit::Env env("DG");
-        return env.get<bool>("JIT_PRELOAD", false) and not env.get<bool>("JIT_DRY_RUN", false);
-    });
-    m.def("_preload_cache_info", []() {
-        return pybind11::make_tuple(jit->disk_cache.paths, jit->config.include_prefixes,
-                                    jit->config.extra_signature, jit->backend.compiler_info.version,
-                                    jit->device.get_arch(), jit->device.get_arch(false));
-    });
-    m.def("_preload_cached_kernel", [](const std::filesystem::path& entry) {
-        const auto key = entry.extension().string().substr(1);
-        bool loaded = false;
-        jit->mem_cache.get_or_create(key, [&] {
-            auto kernel = deep_jit::CUDA::load(entry, jit->env);
-            loaded = true;
-            return kernel;
-        });
-        return loaded;
     });
     m.def("shutdown", []() {
         runtime = deep_jit::LazyInit<Runtime>(nullptr);

@@ -2,7 +2,6 @@
 #include <torch/python.h>
 
 #include <deep_jit/backend/cuda/backend.hpp>
-#include <deep_jit/python_api.hpp>
 
 #include "apis/config.hpp"
 #include "apis/attention.hpp"
@@ -26,7 +25,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "DeepGEMM C++ library";
 
     // Register JIT objects
-    deep_jit::register_python_api(m, deep_gemm::jit);
+    using JIT = deep_gemm::CUDAJIT;
+    pybind11::class_<JIT, std::shared_ptr<JIT>>(m, "Runtime", pybind11::module_local());
+    m.def("get_jit", []() -> std::shared_ptr<JIT> { return deep_gemm::jit.get(); });
 
     // Register config APIs
     deep_gemm::config::register_apis(m);

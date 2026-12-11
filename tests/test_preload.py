@@ -5,10 +5,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import torch
-import deep_gemm
+from deep_gemm._preload import compatible_entries
 
 
 class TestPreload(unittest.TestCase):
@@ -17,7 +16,6 @@ class TestPreload(unittest.TestCase):
         other = 'gemm.' + 'b' * 32
         with tempfile.TemporaryDirectory() as tmp:
             roots = [Path(tmp) / name for name in ('first', 'second')]
-            info = (roots, ['deep_gemm/'], 'cutlass-test', 'nvcc-test', '100f', '100a')
             for root in roots:
                 for name, arch in ((key, '100a'), (other, '90a')):
                     entry = root / 'cache' / name
@@ -25,60 +23,62 @@ class TestPreload(unittest.TestCase):
                     (entry / '.committed').touch()
                     (entry / 'kernel.cubin').touch()
                     (entry / 'meta.json').write_text(json.dumps({
-                        'config': {'include_prefixes': info[1], 'extra_signature': info[2]},
-                        'compiler_info': {'version': info[3]},
+                        'config': {'include_prefixes': ['deep_gemm/'], 'extra_signature': 'cutlass-test'},
+                        'compiler_info': {'version': 'nvcc-test'},
                         'compiler_options': {'arch': arch},
                     }))
-            # An unpublished, incomplete entry should be invisible to both modes.
-            pending = 'gemm.' + 'c' * 32
-            (roots[0] / 'cache' / pending).mkdir()
-            with patch.object(deep_gemm._C, '_preload_cache_info', return_value=info), \
-                 patch.object(deep_gemm._C, '_preload_cached_kernel', return_value=True) as load:
-                self.assertEqual(deep_gemm.preload_cached_kernels(), 1)
-                load.assert_called_once_with(roots[0] / 'cache' / key)
-                with self.assertRaises(ValueError):
-                    deep_gemm.preload_cached_kernels([other])
-                with self.assertRaises(FileNotFoundError):
-                    deep_gemm.preload_cached_kernels([pending])
-                with self.assertRaises(ValueError):
-                    deep_gemm.preload_cached_kernels(['../' + key])
-                (roots[0] / 'cache' / key / '.committed').unlink()
-                self.assertEqual(deep_gemm.preload_cached_kernels([key, key]), 1)
-                load.assert_called_with(roots[1] / 'cache' / key)
+            args = roots, ['deep_gemm/'], 'cutlass-test', 'nvcc-test', ('100f', '100a')
+            self.assertEqual(list(compatible_entries(*args)), [roots[0] / 'cache' / key])
+            (roots[0] / 'cache' / key / '.committed').unlink()
+            self.assertEqual(list(compatible_entries(*args)), [roots[1] / 'cache' / key])
+
+    def test_import_stays_lazy(self):
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES='', DG_JIT_PRELOAD='1')
+        subprocess.run([sys.executable, '-c', 'import torch, deep_gemm; assert not torch.cuda.is_initialized()'],
+                       env=env, check=True)
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10),
                          'requires SM90 or SM100')
-    def test_gemm_reuses_preloaded_kernel(self):
-        worker = """
-import sys
-from pathlib import Path
-import torch
-torch.cuda.set_device(0)
-import deep_gemm
-deep_gemm.use_deterministic_algorithms(True)  # Use the JIT kernel for BF16 GEMM.
-root = Path(sys.argv[1])
-mode = sys.argv[2]
-if mode != 'seed':
-    names = [p.name for p in (root / 'cache').iterdir()]
-    assert names
-    count = deep_gemm.preload_cached_kernels(names)
-    assert count == (len(names) if mode == 'explicit' else 0), (mode, count, names)
-    assert deep_gemm.preload_cached_kernels() == 0
-    (root / 'cache').rename(root / 'saved')
-a = torch.ones((128, 512), dtype=torch.bfloat16, device='cuda')
-b = torch.ones((256, 512), dtype=torch.bfloat16, device='cuda')
-d = a.new_empty((128, 256))
-deep_gemm.bf16_gemm_nt(a, b, d)
-assert torch.equal(d, torch.full_like(d, 512))
-if mode != 'seed':
-    assert not (root / 'cache').exists(), 'GEMM missed the process cache and rebuilt the kernel'
-    (root / 'saved').rename(root / 'cache')
-"""
+    def test_first_gemm_preloads_later_shapes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for mode in ('seed', 'explicit', 'import'):
-                env = dict(os.environ, DG_JIT_CACHE_DIR=tmp, DG_JIT_PRELOAD=str(int(mode == 'import')))
-                subprocess.run([sys.executable, '-c', worker, tmp, mode], env=env, check=True)
+            for mode in ('seed', 'preload', 'lazy'):
+                env = dict(os.environ, DG_JIT_CACHE_DIR=tmp, DG_JIT_PRELOAD=str(int(mode == 'preload')))
+                subprocess.run([sys.executable, __file__, '--worker', tmp, mode], env=env, check=True)
+
+
+def run_worker(root, mode):
+    import deep_gemm
+    torch.cuda.set_device(0)
+    deep_gemm.use_deterministic_algorithms(True)  # Use JIT kernels for both BF16 GEMMs.
+
+    def gemm(n):
+        a = torch.ones((128, 512), dtype=torch.bfloat16, device='cuda')
+        b = torch.ones((n, 512), dtype=torch.bfloat16, device='cuda')
+        d = a.new_empty((128, n))
+        deep_gemm.bf16_gemm_nt(a, b, d, compiled_dims='nk')
+        torch.testing.assert_close(d, torch.full_like(d, 512), rtol=0, atol=0)
+
+    gemm(256)
+    cache = root / 'cache'
+    if mode == 'seed':
+        first = set(cache.iterdir())
+        gemm(512)
+        assert set(cache.iterdir()) - first, 'second shape must use a distinct cache entry'
+    else:
+        # The second shape has never been requested by this worker. Force any
+        # process-cache miss to leave evidence by rebuilding its disk entry.
+        saved = root / 'saved'
+        cache.rename(saved)
+        gemm(512)
+        if mode == 'preload':
+            assert not cache.exists(), 'later GEMM rebuilt a kernel that should already be resident'
+            saved.rename(cache)
+        else:
+            assert any(cache.glob('*/.committed')), 'lazy control did not exercise a disk-cache miss'
 
 
 if __name__ == '__main__':
-    unittest.main()
+    if sys.argv[1:2] == ['--worker']:
+        run_worker(Path(sys.argv[2]), sys.argv[3])
+    else:
+        unittest.main()

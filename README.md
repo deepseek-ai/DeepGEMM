@@ -158,7 +158,7 @@ Each `DG_JIT_*` variable falls back to the corresponding global `DJ_JIT_*` varia
     - `DG_PRINT_CONFIGS`: `0` or `1`, print selected configs for each shape, `0` by default
 - JIT cache
     - `DG_JIT_CACHE_DIR`: string, cache directory (or a `:`-separated list of directories) for compiled kernels; lookup searches all paths front-to-back (first hit wins) and a cache miss compiles into the first path, `$HOME/.dj` by default
-    - `DG_JIT_PRELOAD=1`: load compatible, committed CUDA kernels from the configured cache roots at import (default: off). Use in workers that select their CUDA device before importing DeepGEMM. Preloading trades startup time and GPU module memory for fewer first-use stalls during a run.
+    - `DG_JIT_PRELOAD`: set to `1` to load all compatible cached CUDA kernels on the first DeepGEMM JIT kernel request in each process. For short training runs this concentrates existing cubin loads in the first step that uses DeepGEMM. Uncached kernels still compile on demand. The default is `0`.
 - Compiler selection
     - `DG_JIT_NVCC_COMPILER`: string, NVCC compiler path; otherwise CUDA is found through `CUDA_HOME`, `CUDA_PATH`, `which nvcc`, then `/usr/local/cuda`
     - `DG_JIT_CPP_STANDARD`: integer, C++ standard version, `20` by default
@@ -178,18 +178,6 @@ Each `DG_JIT_*` variable falls back to the corresponding global `DJ_JIT_*` varia
 - Build options
     - `DG_SKIP_CUDA_BUILD`: `0` or `1`, skip CUDA extension build during installation, `0` by default
     - `DG_FORCE_BUILD`: `0` or `1`, force local build instead of downloading pre-built wheels, `0` by default
-
-For launchers that import DeepGEMM before assigning devices, leave the environment
-switch unset and preload explicitly before the first timed step:
-
-```python
-torch.cuda.set_device(local_rank)
-num_loaded = deep_gemm.preload_cached_kernels()
-```
-
-To select a known workload, pass an iterable of cache directory names
-(`tag.digest`) to the same function. It returns the number of newly loaded
-kernels. Shapes absent from the disk cache compile on demand as usual.
 
 For additional examples and details, please refer to [the test code](tests) or review the corresponding Python documentation.
 
