@@ -14,6 +14,7 @@ except ImportError:
 
 # Configs
 from . import _C
+from .preload import preload_cached_kernels
 from ._C import (
     shutdown,
     set_num_sms,
@@ -128,5 +129,8 @@ _C.init(os.path.dirname(os.path.abspath(__file__)))
 # Native cuBLASLt exit callbacks can free handle storage before C++ static destructors.
 # Release handles and workspaces while Python, PyTorch and CUDA are still available.
 atexit.register(shutdown)
+
+if _C._should_preload_on_import():
+    preload_cached_kernels()
 
 __version__ = '2.9.4'
