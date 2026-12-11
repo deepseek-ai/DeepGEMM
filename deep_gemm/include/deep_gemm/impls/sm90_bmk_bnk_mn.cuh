@@ -20,7 +20,8 @@ template <uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kSplitFactor,
           uint32_t kNumStages,
-          uint32_t kNumTMAThreads, uint32_t kNumMathThreads>
+          uint32_t kNumTMAThreads, uint32_t kNumMathThreads,
+          bool kUseVecAtomic = true>
 CUTLASS_GLOBAL __launch_bounds__(kNumTMAThreads + kNumMathThreads, 1) void
 sm90_bmn_bnk_mn_gemm_impl(const uint32_t shape_s,
                           const __grid_constant__ cute::TmaDescriptor tensor_map_a,
@@ -159,18 +160,23 @@ sm90_bmn_bnk_mn_gemm_impl(const uint32_t shape_s,
 
         const auto row = m_block_idx * BLOCK_M + warp_idx * 16 + lane_idx / 4;
         const auto col = n_block_idx * BLOCK_N + (lane_idx % 4) * 2;
+        const auto atomic_add_pair = [](float *dst, const float v0, const float v1) {
+            if constexpr (kUseVecAtomic) {
+                atomicAdd(reinterpret_cast<float2*>(dst), make_float2(v0, v1));
+            } else {
+                // `float2` global atomics require 8-byte alignment; fall back to scalar `atomicAdd` when 4-byte aligned.
+                atomicAdd(dst, v0);
+                atomicAdd(dst + 1, v1);
+            }
+        };
         #pragma unroll
         for (uint32_t i = 0; i < WGMMA::kNumAccum / 4; ++ i) {
             if (col + i * 8 >= SHAPE_N)
                 break;
-            if (row < SHAPE_M) {
-                atomicAdd(reinterpret_cast<float2*>(d + (row + 0) * SHAPE_N + col + i * 8),
-                          make_float2(accum[i * 4 + 0], accum[i * 4 + 1]));
-            }
-            if (row + 8 < SHAPE_M) {
-                atomicAdd(reinterpret_cast<float2*>(d + (row + 8) * SHAPE_N + col + i * 8),
-                          make_float2(accum[i * 4 + 2], accum[i * 4 + 3]));
-            }
+            if (row < SHAPE_M)
+                atomic_add_pair(d + (row + 0) * SHAPE_N + col + i * 8, accum[i * 4 + 0], accum[i * 4 + 1]);
+            if (row + 8 < SHAPE_M)
+                atomic_add_pair(d + (row + 8) * SHAPE_N + col + i * 8, accum[i * 4 + 2], accum[i * 4 + 3]);
         }
     }
 #else
