@@ -267,6 +267,9 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                     ptx::warpgroup_fence_operand(accum[i]);
                 ptx::warpgroup_wait<0>();
 
+                // Order shared-memory reads before the producer reuses this stage
+                cutlass::arch::fence_view_async_shared();
+
                 // Release KV empty
                 empty_kv_barriers[kv_stage_idx]->arrive();
 
@@ -311,6 +314,9 @@ void sm90_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                 }
             }
             num_total_kv_blocks += num_kv_blocks;
+
+            // Order shared-memory reads before the producer reuses this stage
+            cutlass::arch::fence_view_async_shared();
 
             // Release Q empty
             empty_q_barriers[q_stage_idx]->arrive();
