@@ -231,8 +231,11 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
             // Current Q changes
             if (q_idx != next_q_idx) {
                 // Release Last Q empty
-                if (q_iter_idx > 0)
+                if (q_iter_idx > 0) {
+                    // Order shared-memory reads before the producer reuses this stage
+                    cutlass::arch::fence_view_async_shared();
                     empty_q_barriers[(q_iter_idx - 1) % kNumQStages]->arrive();
+                }
 
                 // Wait TMA Q arrival
                 CUTE_TIE(get_q_pipeline(q_iter_idx ++), q_stage_idx, q_phase);
@@ -287,6 +290,9 @@ void sm90_fp8_paged_mqa_logits(const uint32_t batch_size,
 
             // Wait WGMMA
             ptx::warpgroup_wait<0>();
+
+            // Order shared-memory reads before the producer reuses this stage
+            cutlass::arch::fence_view_async_shared();
 
             // Release KV empty
             empty_kv_barriers[kv_stage_idx]->arrive();
