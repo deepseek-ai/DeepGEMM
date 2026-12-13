@@ -150,11 +150,14 @@ sm90_bf16_gemm_impl(int* grouped_layout,
 
         // NOTES: only one thread (or warp) will be used
         // We use the third warp, as warp 0/1 may be doing WGMMA with `BLOCK_M == 32`
-        if (warp_idx == kNumMathThreads / 32 + 2 and cute::elect_one_sync()) {
+        // The scan needs the entire warp, but only one lane advances the TMA pipeline.
+        if (warp_idx == kNumMathThreads / 32 + 2 and (scheduler.kWarpScan or cute::elect_one_sync())) {
             DG_STATIC_ASSERT(kNumTMAThreads >= 128, "Need at least 128 threads for TMA warp-group");
 
             // Persistently schedule over blocks
             while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
+                if (scheduler.kWarpScan and lane_idx != 0)
+                    continue;
                 if (is_k_grouped_contiguous(kGemmType) and scheduler.current_shape_k == 0)
                     continue;
 
@@ -201,6 +204,8 @@ sm90_bf16_gemm_impl(int* grouped_layout,
                 }
             }
 
+            if (scheduler.kWarpScan and lane_idx != 0)
+                return;
             // To safely deconstruct distributed shared barriers, we need another round of empty waits
             if constexpr (kNumTMAMulticast > 1) {
                 for (uint32_t i = 0; i < kNumStages; advance_pipeline(i))
