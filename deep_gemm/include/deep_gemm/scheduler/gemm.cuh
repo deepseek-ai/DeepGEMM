@@ -184,23 +184,66 @@ struct Scheduler {
         return BLOCK_M;
     }
 
+    // On Hopper, the TMA warp and each math warp can distribute a window of
+    // masked groups across lanes. Keep the inclusive ends in registers and
+    // reuse them until the persistent CTA advances beyond that window.
+#if __CUDA_ARCH__ == 900
+    static constexpr bool kWarpScan = kGemmType == GemmType::MGroupedMasked and kNumGroups >= 64;
+#else
+    static constexpr bool kWarpScan = false;
+#endif
+    uint32_t next_window = 0, window_end_m = 0, lane_end_m = 0, lane_blocks = 0;
+
+    CUTLASS_DEVICE bool find_masked_group(const uint32_t next_block_idx) {
+        while (next_block_idx >= window_end_m * num_n_blocks) {
+            if (next_window >= kNumGroups)
+                return false;
+            const uint32_t lane = threadIdx.x % 32;
+            const uint32_t group = next_window + lane;
+            lane_blocks = group < kNumGroups ?
+                math::ceil_div(static_cast<uint32_t>(grouped_layout[group]), BLOCK_M) : 0;
+            lane_end_m = lane_blocks;
+            #pragma unroll
+            for (uint32_t delta = 1; delta < 32; delta *= 2) {
+                const auto other = __shfl_up_sync(0xffffffff, lane_end_m, delta);
+                if (lane >= delta)
+                    lane_end_m += other;
+            }
+            lane_end_m += window_end_m;
+            window_end_m = __shfl_sync(0xffffffff, lane_end_m, 31);
+            next_window += 32;
+        }
+
+        const auto owners = __ballot_sync(0xffffffff, next_block_idx < lane_end_m * num_n_blocks);
+        const auto owner = __ffs(owners) - 1;
+        current_group_idx = next_window - 32 + owner;
+        num_m_blocks = __shfl_sync(0xffffffff, lane_blocks, owner);
+        current_m_cumsum = __shfl_sync(0xffffffff, lane_end_m, owner) - num_m_blocks;
+        return true;
+    }
+
     CUTLASS_DEVICE bool get_next_block(uint32_t& m_block_idx, uint32_t& n_block_idx) {
         const auto next_block_idx = (++ current_iter) * kNumSMs + blockIdx.x;
 
         if constexpr (kGemmType == GemmType::MGroupedMasked) {
-            while (true) {
-                // End of the task
-                if (current_group_idx == kNumGroups)
+            if constexpr (kWarpScan) {
+                if (not find_masked_group(next_block_idx))
                     return false;
+            } else {
+                while (true) {
+                    // End of the task
+                    if (current_group_idx == kNumGroups)
+                        return false;
 
-                // Within current group
-                num_m_blocks = math::ceil_div(static_cast<uint32_t>(grouped_layout[current_group_idx]), BLOCK_M);
-                const auto current_m_block_cumsum = current_m_cumsum + num_m_blocks;
-                if (next_block_idx < current_m_block_cumsum * num_n_blocks)
-                    break;
+                    // Within current group
+                    num_m_blocks = math::ceil_div(static_cast<uint32_t>(grouped_layout[current_group_idx]), BLOCK_M);
+                    const auto current_m_block_cumsum = current_m_cumsum + num_m_blocks;
+                    if (next_block_idx < current_m_block_cumsum * num_n_blocks)
+                        break;
 
-                // Move to check the next group
-                current_group_idx ++, current_m_cumsum = current_m_block_cumsum;
+                    // Move to check the next group
+                    current_group_idx ++, current_m_cumsum = current_m_block_cumsum;
+                }
             }
 
             get_swizzled_block_idx(next_block_idx - current_m_cumsum * num_n_blocks, m_block_idx, n_block_idx);
