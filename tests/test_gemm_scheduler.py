@@ -24,6 +24,8 @@ HOST_SUPPORT = r"""
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+// Expose Scheduler in gemm.cuh as the real CUDA compile header would.
+#define DG_IN_CUDA_COMPILATION
 #define CUTLASS_DEVICE
 #define CUTLASS_HOST_DEVICE
 #define DG_STATIC_ASSERT(...) static_assert(__VA_ARGS__)
