@@ -110,6 +110,9 @@ void sm100_paged_mqa_logits_metadata(const uint32_t num_q_tokens_total,
     const auto get_split_cost = [&](const uint32_t& num_q_tokens) {
         return 2 * BLOCK_Q * math::ceil_div(num_q_tokens, BLOCK_Q) + num_q_tokens;
     };
+    // Each request also has a startup cost (its Q blocks are loaded even without context), about two splits of
+    // one Q block: without it, requests without context are free and pile up on a single SM
+    constexpr uint32_t kRequestCost = 6 * BLOCK_Q;
 
     // Use the spare request-count bit to flag overflow and fall back to token cost
     constexpr uint32_t kCostOverflowFlag = 0x80000000u;
@@ -117,7 +120,8 @@ void sm100_paged_mqa_logits_metadata(const uint32_t num_q_tokens_total,
     for (uint32_t request_idx = thread_idx; request_idx < num_requests; request_idx += kNumThreads) {
         uint32_t q_token_start_idx, num_q_tokens, context_len;
         get_request_info(request_idx, q_token_start_idx, num_q_tokens, context_len);
-        const uint64_t cost = static_cast<uint64_t>(math::ceil_div(context_len, SPLIT_KV)) * get_split_cost(num_q_tokens);
+        const uint64_t cost = static_cast<uint64_t>(math::ceil_div(context_len, SPLIT_KV)) * get_split_cost(num_q_tokens)
+                              + kRequestCost;
         request_work_prefix[request_idx] = static_cast<uint32_t>(cost);
         cost_overflow |= cost > 0xffffffffu;
     }
@@ -140,19 +144,50 @@ void sm100_paged_mqa_logits_metadata(const uint32_t num_q_tokens_total,
         mqa_logits_metadata_prefix_scan<kNumThreads>(thread_idx, num_requests, request_work_prefix, warp_sums);
     }
     const uint32_t total_cost = num_requests > 0 ? request_work_prefix[num_requests - 1] : 0u;
+    const uint32_t request_cost = use_token_cost ? 0u : kRequestCost;
+
+    // Requests before the first and after the last one with context need no visit at all: find the largest
+    // context-free head `[0, lo)` and tail `[lo, num_requests)`, and keep their cost out of the balanced range.
+    // Search only if the first or the last request has no context
+    const auto get_cost_before = [&](const uint32_t& request_idx) {
+        return request_idx == 0 ? 0u : request_work_prefix[request_idx - 1];
+    };
+    const bool has_head = num_requests > 0 and get_cost_before(1) == request_cost;
+    const bool has_tail = num_requests > 0 and total_cost - get_cost_before(num_requests - 1) == request_cost;
+    uint32_t lo = 0, hi = has_head ? num_requests : 0;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi + 1) / 2;
+        if (get_cost_before(mid) == mid * request_cost)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    const uint32_t cost_begin = lo * request_cost;
+    lo = has_tail ? 0 : num_requests;
+    hi = num_requests;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        if (total_cost - get_cost_before(mid) == (num_requests - mid) * request_cost)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    const uint32_t cost_end = cute::max(get_cost_before(lo), cost_begin);
 
     // Balance cost across SMs at request split boundaries
-    const uint32_t cost_per_sm = total_cost / kNumSMs;
-    const uint32_t cost_remainder = total_cost % kNumSMs;
+    const uint32_t cost_per_sm = (cost_end - cost_begin) / kNumSMs;
+    const uint32_t cost_remainder = (cost_end - cost_begin) % kNumSMs;
     for (uint32_t sm_idx = thread_idx; sm_idx <= kNumSMs; sm_idx += kNumThreads) {
-        const uint32_t target = sm_idx * cost_per_sm + cute::min(sm_idx, cost_remainder);
+        const uint32_t target = cost_begin + sm_idx * cost_per_sm + cute::min(sm_idx, cost_remainder);
         const uint32_t request_idx = mqa_logits_metadata_upper_bound(request_work_prefix, num_requests, target);
         uint32_t q_token_idx = num_q_tokens_total, kv_split_idx = 0;    // Tail sentinel: one-past-the-end
         if (request_idx < num_requests) {
             const uint32_t cost_before = request_idx == 0 ? 0u : request_work_prefix[request_idx - 1];
             uint32_t num_q_tokens, context_len;
             get_request_info(request_idx, q_token_idx, num_q_tokens, context_len);
-            kv_split_idx = (target - cost_before) / (use_token_cost ? num_q_tokens : get_split_cost(num_q_tokens));
+            // Subtract the request startup cost; a request without context starts at split 0
+            kv_split_idx = (cute::max(target - cost_before, request_cost) - request_cost) /
+                           (use_token_cost ? num_q_tokens : get_split_cost(num_q_tokens));
         }
         reinterpret_cast<uint2*>(schedule_meta)[sm_idx] = make_uint2(q_token_idx, kv_split_idx);
     }

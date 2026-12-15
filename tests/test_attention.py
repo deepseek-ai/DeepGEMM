@@ -242,6 +242,8 @@ def ref_paged_mqa_logits(q: torch.Tensor, kv_cache: torch.Tensor,
     for i in range(batch_size):
         q_context_lens = context_lens[i]
         context_len = q_context_lens.max().item()
+        if context_len == 0:
+            continue
         weight_slice = weights[i * next_n:(i + 1) * next_n, :].transpose(0, 1).contiguous()
 
         num_blocks = (context_len + block_size - 1) // block_size
@@ -325,11 +327,15 @@ def test_paged_mqa_logits():
                                         continue
                                     if num_sequences * max_tokens_per_batch > max_q_tokens:
                                         continue
-                                    yield fmt, dtype, block_kv, num_sequences, max_tokens_per_batch, num_heads, head_dim, avg_kv
+                                    # Varlen requests may have no context, e.g. when it is held by another rank
+                                    for empty_ratio in ((0.0, 0.75) if is_varlen and avg_kv == 8192 else (0.0, )):
+                                        yield (fmt, dtype, block_kv, num_sequences, max_tokens_per_batch,
+                                               num_heads, head_dim, avg_kv, empty_ratio)
 
     print('Testing Paged MQA Logits:')
 
-    for fmt, dtype, block_kv, num_sequences, max_tokens_per_batch, num_heads, head_dim, avg_kv in sample_mqa_cases('paged', list(enumerate_paged_mqa_logits())):
+    for (fmt, dtype, block_kv, num_sequences, max_tokens_per_batch,
+         num_heads, head_dim, avg_kv, empty_ratio) in sample_mqa_cases('paged', list(enumerate_paged_mqa_logits())):
         # Query layout: varlen rows `(num_q_tokens, 1)` or fixed `(num_sequences, next_n)`
         if is_varlen:
             tokens_per_seq = torch.randint(1, max_tokens_per_batch + 1, (num_sequences,), device='cuda', dtype=torch.int)
@@ -345,12 +351,17 @@ def test_paged_mqa_logits():
         weights = torch.randn((num_q_tokens, num_heads), device='cuda', dtype=dtype)
         kernel_weights = to_mqa_weights(weights)
         context_lens = torch.randint(int(0.7 * avg_kv), int(1.3 * avg_kv), (num_sequences,), device='cuda', dtype=torch.int)
+        # Keep the first sequence so that the batch always has some context
+        is_empty = torch.rand(num_sequences, device='cuda') < empty_ratio
+        is_empty[0] = False
+        context_lens[is_empty] = 0
 
         # Per-token context lengths: the tokens of a sequence see growing prefixes, the last one the full length
         if is_varlen:
             offsets_within_seq = torch.cat([torch.arange(n.item(), device='cuda', dtype=torch.int) for n in tokens_per_seq])
+            offsets_within_seq[is_empty.repeat_interleave(tokens_per_seq)] = 0
             context_lens_nextn = (context_lens.repeat_interleave(tokens_per_seq) + offsets_within_seq).view(-1, 1)
-            max_ctx_len_per_seq = context_lens + (tokens_per_seq - 1)
+            max_ctx_len_per_seq = context_lens_nextn.view(-1)[tokens_per_seq.cumsum(0) - 1]
         else:
             context_lens_nextn = ((context_lens.unsqueeze(1) + 1) * torch.rand(batch_size, next_n, device='cuda')).int()
             context_lens_nextn[:, -1] = context_lens
@@ -438,7 +449,8 @@ def test_paged_mqa_logits():
         relu_per_sm_cycle = reduce_relus / (t * deep_gemm.get_num_sms() * 1.9 * 1e9)
         tokens_desc = f'MaxTPR={max_tokens_per_batch:2}' if is_varlen else f'NextN={next_n:2}'
         print(f' > Fmt={fmt:5}, DType={dtype_tag(dtype):4}, '
-              f'PAGE_KV={block_kv:3}, BSZ={num_sequences:4}, {tokens_desc}, H={num_heads:2}, D={head_dim:3}, L={avg_kv:6}: '
+              f'PAGE_KV={block_kv:3}, BSZ={num_sequences:4}, {tokens_desc}, H={num_heads:2}, D={head_dim:3}, L={avg_kv:6}, '
+              f'Empty={empty_ratio:4.2f}: '
               f'{tflops_calc / t:4.0f} TFLOPS, {t * 1e6:4.0f} us, Metadata={metadata_t * 1e6:4.0f} us, '
               f'{total_bytes / t / 1e9:4.0f} GB/s, {relu_per_sm_cycle:4.1f} relu/cyc/SM')
 
