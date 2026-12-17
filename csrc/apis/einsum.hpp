@@ -21,6 +21,14 @@ namespace deep_gemm::einsum {
 
 static void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
                        const std::optional<torch::Tensor>& c) {
+    const auto [s , m, k ] = get_shape<3>(a);
+    const auto [s_, n, k_] = get_shape<3>(b);
+    DG_HOST_ASSERT(s == s_ and k == k_);
+
+    // Validate `d` is `(m, n)` before any launch: an undersized `d` would silently write out of bounds
+    const auto [m_, n_] = get_shape<2>(d);
+    DG_HOST_ASSERT(m_ == m and n_ == n);
+
     // Currently FP32 only support the accumulated expression
     if (d.scalar_type() == torch::kFloat) {
         DG_HOST_ASSERT(c->data_ptr() == d.data_ptr() and c->sizes() == d.sizes() and c->strides() == d.strides());
@@ -41,10 +49,6 @@ static void bmk_bnk_mn(const torch::Tensor& a, const torch::Tensor& b, const tor
     DG_HOST_ASSERT(a.is_contiguous());
     DG_HOST_ASSERT(b.is_contiguous());
     DG_HOST_ASSERT(d.is_contiguous());
-
-    const auto [s , m, k ] = get_shape<3>(a);
-    const auto [s_, n, k_] = get_shape<3>(b);
-    DG_HOST_ASSERT(s == s_ and k == k_);
 
     // Dispatch implementation
     const auto arch_major = jit->device.get_arch_major();
