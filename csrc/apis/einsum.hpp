@@ -242,9 +242,32 @@ static void fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
                       resolve_epilogue_class(merged_epilogue_class, c, d_tensor));
     } else {
         DG_HOST_ASSERT(merged_epilogue_class == nullptr and "Custom epilogues require SM100");
-        const auto major_sfb = get_major_type_ab(sfb);
         DG_HOST_ASSERT(gran_k_a == 128 and gran_k_b == 128);
-        sm90_fp8_bmm(a, transformed_sfa, b, transformed_sfb, c, d_tensor, batch_size, m, n, k, major_a, major_b, major_sfb, compiled_dims);
+        const auto [gran_m, gran_n, gran_k] = recipe.value();
+        DG_HOST_ASSERT(gran_m == 1 and gran_k == 128);
+        if (gran_n == 1) {
+            auto acc = torch::empty({m, n}, d_tensor.options().dtype(torch::kFloat));
+            for (int i = 0; i < batch_size; ++i) {
+                if (c.has_value())
+                    acc.copy_(d_tensor.select(0, i));
+                else
+                    acc.zero_();
+                sm90_fp8_gemm_1d1d(a.select(0, i).contiguous(), transformed_sfa.select(0, i),
+                                   b.select(0, i).contiguous(), transformed_sfb.select(0, i),
+                                   acc, acc, m, n, k, major_a, major_b, compiled_dims);
+                d_tensor.select(0, i).copy_(acc);
+            }
+        } else {
+            DG_HOST_ASSERT(gran_n == 128);
+            const auto major_sfb = get_major_type_ab(transformed_sfb);
+            if (c.has_value() or d_tensor.scalar_type() == torch::kFloat) {
+                auto gemm_out = torch::empty({batch_size, m, n}, d_tensor.options().dtype(torch::kBFloat16));
+                sm90_fp8_bmm(a, transformed_sfa, b, transformed_sfb, std::nullopt, gemm_out, batch_size, m, n, k, major_a, major_b, major_sfb, compiled_dims);
+                d_tensor.copy_(c.has_value() ? (d_tensor.to(torch::kFloat) + gemm_out.to(torch::kFloat)) : gemm_out.to(d_tensor.scalar_type()));
+            } else {
+                sm90_fp8_bmm(a, transformed_sfa, b, transformed_sfb, std::nullopt, d_tensor, batch_size, m, n, k, major_a, major_b, major_sfb, compiled_dims);
+            }
+        }
     }
 }
 
