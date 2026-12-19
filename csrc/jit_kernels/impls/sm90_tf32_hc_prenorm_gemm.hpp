@@ -47,8 +47,8 @@ static void sm90_tf32_hc_prenorm_gemm(const torch::Tensor& a,
                                                                  swizzle_cd_mode)
                                                : make_tma_3d_desc(d, n, m, num_splits,
                                                                   block_n, block_m, 1,
-                                                                  static_cast<int>(d.stride(-2)),
-                                                                  static_cast<int>(d.stride(-3)),
+                                                                  d.stride(-2),
+                                                                  d.stride(-3),
                                                                   swizzle_cd_mode);
 
     // Calculate stages
