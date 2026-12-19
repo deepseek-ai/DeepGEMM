@@ -21,8 +21,22 @@ _gemm_configs = [
 
 # NOTES: we only consider A100 shared memory sizes here, as legacy kernels are only used for Ampere
 _gemm_configs = list(filter(lambda x: get_config_smem_size(x) <= 166912, _gemm_configs))
-_gemm_configs = list(filter(lambda x: x.kwargs['BLOCK_SIZE_M'] <= get_mk_alignment_for_contiguous_layout(), _gemm_configs))
-_gemm_configs = list(filter(lambda x: x.kwargs['BLOCK_SIZE_K'] <= get_mk_alignment_for_contiguous_layout(), _gemm_configs))
 
-get_m_grouped_gemm_configs = lambda: list(filter(lambda x: x.kwargs['BLOCK_SIZE_M'] <= get_mk_alignment_for_contiguous_layout(), _gemm_configs))
-get_k_grouped_gemm_configs = lambda: list(filter(lambda x: x.kwargs['BLOCK_SIZE_K'] <= get_mk_alignment_for_contiguous_layout(), _gemm_configs))
+get_m_grouped_gemm_configs = lambda: list(_gemm_configs)
+get_k_grouped_gemm_configs = lambda: list(_gemm_configs)
+
+
+def prune_m_grouped_gemm_configs(configs, named_args, **kwargs):
+    mk_alignment = kwargs.get('MK_ALIGNMENT', named_args.get('MK_ALIGNMENT'))
+    pruned = [cfg for cfg in configs if mk_alignment % cfg.kwargs['BLOCK_SIZE_M'] == 0]
+    if not pruned:
+        raise ValueError(f'No legacy Triton M-grouped GEMM config supports mk_alignment={mk_alignment}')
+    return pruned
+
+
+def prune_k_grouped_gemm_configs(configs, named_args, **kwargs):
+    mk_alignment = kwargs.get('MK_ALIGNMENT', named_args.get('MK_ALIGNMENT'))
+    pruned = [cfg for cfg in configs if mk_alignment % cfg.kwargs['BLOCK_SIZE_K'] == 0]
+    if not pruned:
+        raise ValueError(f'No legacy Triton K-grouped GEMM config supports mk_alignment={mk_alignment}')
+    return pruned
