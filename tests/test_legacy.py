@@ -84,6 +84,61 @@ def test_k_grouped_gemm_contiguous_tl() -> None:
     print()
 
 
+def test_dynamic_mk_alignment_tl() -> None:
+    print('Testing legacy Triton grouped GEMM with dynamic mk_alignment (128 -> 64 -> 128):')
+    orig_align = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    try:
+        for align in (128, 64, 128):
+            deep_gemm.set_mk_alignment_for_contiguous_layout(align)
+            # M-grouped: 2 groups of `align` tokens with distinct experts
+            m, n, k = 2 * align, 256, 256
+            a = torch.randn((m, k), dtype=torch.bfloat16, device='cuda')
+            b = torch.randn((2, n, k), dtype=torch.bfloat16, device='cuda')
+            m_indices = torch.cat([
+                torch.zeros(align, dtype=torch.int32, device='cuda'),
+                torch.ones(align, dtype=torch.int32, device='cuda'),
+            ])
+            ref_m = torch.cat([
+                (a[:align].float() @ b[0].float().T).to(torch.bfloat16),
+                (a[align:].float() @ b[1].float().T).to(torch.bfloat16),
+            ], dim=0)
+
+            d = torch.empty_like(ref_m)
+            deep_gemm.legacy.m_grouped_bf16_gemm_nt_contiguous_tl(a, b, d, m_indices)
+            diff = calc_diff(d, ref_m)
+            assert diff < 0.001, f'm_grouped {align=}, {diff:.5f}'
+
+            d_fused = torch.empty_like(ref_m)
+            m_row_indices = torch.arange(0, m, dtype=torch.int32, device='cuda')
+            deep_gemm.legacy.a_fused_m_grouped_bf16_gemm_nt_contiguous_tl(a, b, d_fused, (m_indices, m_row_indices))
+            diff = calc_diff(d_fused, ref_m)
+            assert diff < 0.001, f'a_fused_m_grouped {align=}, {diff:.5f}'
+
+            # K-grouped: 2 groups of `align` K each
+            m_k, n_k, k_total = 128, 128, 2 * align
+            a_k = torch.randn((k_total, m_k), dtype=torch.bfloat16, device='cuda')
+            b_k = torch.randn((k_total, n_k), dtype=torch.bfloat16, device='cuda')
+            k_indices = torch.arange(0, k_total, dtype=torch.int32, device='cuda')
+            k_start = torch.tensor([0, align], dtype=torch.int32, device='cuda')
+            k_end = torch.tensor([align, k_total], dtype=torch.int32, device='cuda')
+            ref_k = torch.stack([
+                a_k[:align].float().T @ b_k[:align].float(),
+                a_k[align:].float().T @ b_k[align:].float(),
+            ], dim=0)
+
+            for func_name in (
+                'a_fused_k_grouped_bf16_gemm_tn_contiguous_tl',
+                'b_fused_k_grouped_bf16_gemm_tn_contiguous_tl',
+            ):
+                d_k = torch.zeros((2, m_k, n_k), dtype=torch.float32, device='cuda')
+                getattr(deep_gemm.legacy, func_name)(a_k, b_k, d_k, (k_indices, k_start, k_end), False)
+                diff = calc_diff(d_k, ref_k)
+                assert diff < 0.001, f'{func_name} {align=}, {diff:.5f}'
+    finally:
+        deep_gemm.set_mk_alignment_for_contiguous_layout(orig_align)
+    print()
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
     random.seed(0)
@@ -93,3 +148,4 @@ if __name__ == '__main__':
 
     test_m_grouped_gemm_contiguous_tl()
     test_k_grouped_gemm_contiguous_tl()
+    test_dynamic_mk_alignment_tl()

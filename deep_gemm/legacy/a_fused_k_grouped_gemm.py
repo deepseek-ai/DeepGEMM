@@ -7,7 +7,12 @@ from .tune_options import *
 from .._C import get_mk_alignment_for_contiguous_layout
 
 
-@triton.autotune(configs=get_k_grouped_gemm_configs(), key=[], restore_value=['d_ptr'])
+@triton.autotune(
+    configs=get_k_grouped_gemm_configs(),
+    key=['MK_ALIGNMENT'],
+    prune_configs_by={'early_config_prune': prune_k_grouped_gemm_configs},
+    restore_value=['d_ptr'],
+)
 @triton.jit
 def a_fused_k_grouped_bf16_gemm_contiguous_tl_impl(a_ptr, b_ptr, d_ptr,
                                                    k_indices_ptr, k_start_ptr, k_end_ptr,
@@ -18,7 +23,8 @@ def a_fused_k_grouped_bf16_gemm_contiguous_tl_impl(a_ptr, b_ptr, d_ptr,
                                                    BLOCK_SIZE_M: tl.constexpr,
                                                    BLOCK_SIZE_N: tl.constexpr,
                                                    BLOCK_SIZE_K: tl.constexpr,
-                                                   GROUP_SIZE_M: tl.constexpr):
+                                                   GROUP_SIZE_M: tl.constexpr,
+                                                   MK_ALIGNMENT: tl.constexpr):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
@@ -77,7 +83,8 @@ def a_fused_k_grouped_bf16_gemm_tn_contiguous_tl(a: torch.Tensor, b: torch.Tenso
     assert a.dim() == 2 and b.dim() == 2 and d.dim() == 3
     assert k_start.numel() == k_end.numel() and k_indices.size(0) == b.size(0)
     assert d.size(0) == k_start.numel() and d.size(1) == a.size(1) and d.size(2) == b.size(1)
-    assert b.size(0) % get_mk_alignment_for_contiguous_layout() == 0
+    mk_alignment = get_mk_alignment_for_contiguous_layout()
+    assert b.size(0) % mk_alignment == 0
 
     K_, M = a.shape
     K, N = b.shape
@@ -85,4 +92,4 @@ def a_fused_k_grouped_bf16_gemm_tn_contiguous_tl(a: torch.Tensor, b: torch.Tenso
 
     grid = lambda META: (triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']) * B,)
     a_fused_k_grouped_bf16_gemm_contiguous_tl_impl[grid](
-        a, b, d, k_indices, k_start, k_end, M, N, K, ACC=acc)
+        a, b, d, k_indices, k_start, k_end, M, N, K, ACC=acc, MK_ALIGNMENT=mk_alignment)
