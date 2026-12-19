@@ -17,7 +17,9 @@ namespace deep_gemm::gemm {
 static bool early_return(const int& m, const int &n, const int& k,
                          const torch::Tensor& d, const std::optional<torch::Tensor>& c,
                          const std::optional<torch::Tensor>& sfd = std::nullopt,
-                         const bool& allow_bias = false) {
+                         const bool& allow_bias = false,
+                         const std::shared_ptr<EpilogueClass>& epilogue_class = nullptr,
+                         const std::optional<float>& alpha = std::nullopt) {
     // Do nothing if the problem is empty
     if (m == 0 or n == 0)
         return true;
@@ -48,7 +50,7 @@ static bool early_return(const int& m, const int &n, const int& k,
     }
 
     // With accumulation, do copy before GEMM (assuming the GEMM kernel does not support different C/D)
-    if (c.has_value() and not is_cd_same and not (allow_bias and c->dim() == 2 and c->size(0) == 1))
+    if (c.has_value() and not is_cd_same and not is_bias_epilogue(c, d, allow_bias, epilogue_class, alpha))
         d.copy_(c.value());
     return false;
 }
@@ -107,7 +109,7 @@ static void fp8_fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
 
     // Early return for trivial cases
-    if (early_return(m, n, k, d, c, std::nullopt, true))
+    if (early_return(m, n, k, d, c, std::nullopt, true, epilogue_class, alpha))
         return;
 
     const auto resolved_epilogue_class = resolve_epilogue_class(epilogue_class, c, d, alpha);
@@ -514,7 +516,7 @@ static void bf16_gemm_nt(const torch::Tensor& a,
     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16 or d.scalar_type() == torch::kFloat);
 
     // Early return for trivial cases
-    if (early_return(m, n, k, d, c, std::nullopt, true))
+    if (early_return(m, n, k, d, c, std::nullopt, true, epilogue_class, alpha))
         return;
 
     const auto resolved_epilogue_class = resolve_epilogue_class(epilogue_class, c, d, alpha);

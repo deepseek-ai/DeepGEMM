@@ -357,6 +357,27 @@ def test_cublaslt_batched_symm() -> None:
     print()
 
 
+def test_m1_separate_c_accumulation() -> None:
+    print('Testing M=1 GEMM with separate accumulation tensor c != d:')
+    for out_dtype in (torch.float32, torch.bfloat16):
+        a = torch.randn((1, 128), dtype=torch.bfloat16, device='cuda')
+        b = torch.randn((128, 128), dtype=torch.bfloat16, device='cuda')
+        c = torch.randn((1, 128), dtype=out_dtype, device='cuda')
+        d = torch.zeros((1, 128), dtype=out_dtype, device='cuda')
+        deep_gemm.bf16_gemm_nt(a, b, d, c=c)
+        ref = (a.float() @ b.float().T + c.float()).to(out_dtype)
+        diff = calc_diff(d, ref)
+        assert diff < 1e-4, f'M=1 separate c!=d {out_dtype=}, {diff=}'
+
+        # K == 0 with M=1 separate c != d
+        a0 = torch.empty((1, 0), dtype=torch.bfloat16, device='cuda')
+        b0 = torch.empty((128, 0), dtype=torch.bfloat16, device='cuda')
+        d0 = torch.zeros((1, 128), dtype=out_dtype, device='cuda')
+        deep_gemm.bf16_gemm_nt(a0, b0, d0, c=c)
+        assert torch.equal(d0, c), f'M=1 K=0 separate c!=d {out_dtype=}'
+    print()
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
     random.seed(0)
@@ -370,6 +391,7 @@ if __name__ == '__main__':
         test_m_grouped_gemm_masked()
         test_k_grouped_gemm_contiguous()
 
+    test_m1_separate_c_accumulation()
     test_cublaslt_gemm()
     test_cublaslt_batched_syrk()
     test_cublaslt_batched_symm()

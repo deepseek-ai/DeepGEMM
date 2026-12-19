@@ -191,6 +191,22 @@ public:
     std::optional<torch::Tensor> output_sfd() const override { return sfd; }
 };
 
+// Whether a separate `[1, N]` `c` tensor should be routed through the SM100-only `BiasEpilogue`.
+// When `d.size(0) > 1`, `c` is a broadcast bias vector; when `d.size(0) == 1`, `c` has the same shape
+// as `d` and only selects `BiasEpilogue` on SM100 when no conflicting epilogue/`alpha` is specified.
+static bool is_bias_epilogue(const std::optional<torch::Tensor>& c,
+                             const torch::Tensor& d,
+                             const bool& allow_bias = true,
+                             const std::shared_ptr<EpilogueClass>& epilogue_class = nullptr,
+                             const std::optional<float>& alpha = std::nullopt) {
+    if (not allow_bias or not c.has_value() or d.dim() != 2 or c->dim() != 2 or
+        c->size(0) != 1 or c->data_ptr() == d.data_ptr())
+        return false;
+    if (d.size(0) > 1)
+        return true;
+    return jit->device.get_arch_major() == 10 and epilogue_class == nullptr and not alpha.has_value();
+}
+
 // Resolve the epilogue-related API inputs into the single epilogue class of an SM100 GEMM,
 // validated against the GEMM output: the user class, the standalone `alpha` (an API argument
 // for cuBLASLt signature parity), bias, or the FP8 `(d, sfd)` output pair; all exclusive
@@ -198,9 +214,9 @@ static std::shared_ptr<EpilogueClass> resolve_epilogue_class(const std::shared_p
                                                              const std::optional<torch::Tensor>& c,
                                                              const torch::Tensor& d,
                                                              const std::optional<float>& alpha = std::nullopt,
-                                                             const std::optional<torch::Tensor>& sfd = std::nullopt) {
-    const bool with_bias = c.has_value() and d.dim() == 2 and c->dim() == 2 and
-                           c->size(0) == 1 and c->data_ptr() != d.data_ptr();
+                                                             const std::optional<torch::Tensor>& sfd = std::nullopt,
+                                                             const bool& allow_bias = true) {
+    const bool with_bias = is_bias_epilogue(c, d, allow_bias, epilogue_class, alpha);
     DG_HOST_ASSERT((epilogue_class != nullptr) + alpha.has_value() + sfd.has_value() + with_bias <= 1 and
                    "The epilogue class, `alpha`, the FP8 output pair and bias are exclusive");
 
