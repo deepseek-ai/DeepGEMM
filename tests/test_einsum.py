@@ -280,6 +280,24 @@ def test_fp8_bhd_bhr_hdr(use_ue8m0: bool = True):
     print()
 
 
+def test_bmk_bnk_mn_empty_dims():
+    print('Testing empty dimensions for "bmk, bnk -> mn":')
+    for dtype in (torch.float32, torch.bfloat16):
+        for s, m, n, k in [(2, 0, 128, 64), (2, 128, 0, 64), (0, 128, 128, 64), (2, 128, 128, 0)]:
+            a = torch.randn((s, m, k), device='cuda', dtype=torch.bfloat16)
+            b = torch.randn((s, n, k), device='cuda', dtype=torch.bfloat16)
+            d = torch.full((m, n), 7.5, device='cuda', dtype=dtype)
+            if dtype == torch.float32:
+                deep_gemm.einsum('bmk,bnk->mn', a, b, d, c=d)
+                if m > 0 and n > 0:
+                    assert_check(torch.equal(d, torch.full((m, n), 7.5, device='cuda', dtype=dtype)))
+            else:
+                deep_gemm.einsum('bmk,bnk->mn', a, b, d)
+                if m > 0 and n > 0:
+                    assert_check(torch.equal(d, torch.zeros((m, n), device='cuda', dtype=dtype)))
+    print()
+
+
 if __name__ == '__main__':
     torch.manual_seed(0)
     random.seed(0)
@@ -288,6 +306,7 @@ if __name__ == '__main__':
     print(f' > {deep_gemm.__path__}\n')
 
     test_bmk_bnk_mn()
+    test_bmk_bnk_mn_empty_dims()
     test_bhr_hdr_bhd()
     test_bhd_hdr_bhr()
     test_bhd_bhr_hdr()
