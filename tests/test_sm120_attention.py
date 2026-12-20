@@ -259,9 +259,64 @@ def test_sm120_paged_mqa_fused_single_atom(fp4, next_n):
                     check_logits(out[row * next_n + token, :end].cpu(), ref[token, :end], dtype)
                     check_logits(mutated[row * next_n + token, :end].cpu(), ref[token, :end] * 0.5, dtype)
                     torch.testing.assert_close(eager[row * next_n + token, :end], out[row * next_n + token, :end], rtol=0, atol=0)
+        # Verify all-zero context_lens batch completes without hang/corruption.
+        before = backing.clone()
+        zero_ctx = torch.zeros_like(contexts)
+        zero_meta = deep_gemm.get_paged_mqa_logits_metadata(zero_ctx, page, deep_gemm.get_num_sms())
+        assert zero_meta[-1, 0].item() == batch
+        zero_out = deep_gemm.fp8_fp4_paged_mqa_logits(
+            (q, qsf), cache, weights, zero_ctx, table, zero_meta, max_context_len, logits_dtype=torch.float32)
+        torch.cuda.synchronize()
+        assert zero_out.shape == (batch * next_n, max_context_len)
+        assert torch.equal(backing, before)
     finally:
         deep_gemm.set_num_sms(old_sms)
     print(f' > SM120 paged MQA fused single atom: {fp4=}, {next_n=}')
+
+
+@test_filter(lambda: get_arch_major() == 12)
+@pytest.mark.parametrize('dim,heads,page', ((32, 32, 64), (64, 32, 128), (128, 32, 64)))
+@pytest.mark.parametrize('next_n', (3, 4))
+def test_sm120_paged_mqa_fused_dims_and_heads(dim, heads, page, next_n):
+    # Covers head_dim in {32, 64, 128}, heads=32, and page in {64, 128} on the
+    # fused next_n in {3, 4} single-atom path.
+    pages_per_req, batch = 3, 3
+    pages = batch * pages_per_req
+    max_context_len = pages_per_req * page - 5
+    kv, _, decoded = mqa_operand((pages * page, dim), False, 2)
+    sf = torch.pow(2.0, (torch.arange(pages * page) % 3 - 4).float()).cuda()
+    decoded *= sf.cpu()[:, None]
+    page_bytes = page * (dim + 4)
+    stride = (page_bytes + 511) // 512 * 512
+    backing = torch.full((pages * stride + 32,), 19, dtype=torch.uint8, device='cuda')
+    cache = backing.as_strided((pages, page, 1, dim + 4), (stride, dim + 4, dim + 4, 1))
+    for p in range(pages):
+        backing[p * stride:p * stride + page * dim].copy_(
+            kv[p * page:(p + 1) * page].contiguous().view(torch.uint8).reshape(-1))
+        backing[p * stride + page * dim:p * stride + page_bytes].copy_(
+            sf[p * page:(p + 1) * page].contiguous().view(torch.uint8).reshape(-1))
+    table_cpu = torch.arange(pages, dtype=torch.int32).reshape(batch, pages_per_req)
+    table = table_cpu.cuda()
+    q, qsf, qr = mqa_operand((batch, next_n, heads, dim), False, 1)
+    weights_cpu = ((torch.arange(batch * next_n * heads).reshape(batch * next_n, heads) % 7 - 3).float() / 8)
+    weights = weights_cpu.cuda()
+    contexts_cpu = torch.tensor([
+        [max_context_len - (next_n - 1 - t) for t in range(next_n)],
+        [0] * next_n,
+        [page + 3 + t for t in range(next_n)],
+    ], dtype=torch.int32)
+    contexts = contexts_cpu.cuda()
+    meta = deep_gemm.get_paged_mqa_logits_metadata(contexts, page, deep_gemm.get_num_sms())
+    assert meta[-1, 0].item() == batch
+    out = deep_gemm.fp8_fp4_paged_mqa_logits(
+        (q, qsf), cache, weights, contexts, table, meta, max_context_len, logits_dtype=torch.float32)
+    for row in range(batch):
+        keys = torch.cat([decoded[p * page:(p + 1) * page] for p in table_cpu[row].tolist()])
+        ref = mqa_reference(qr[row], keys, weights_cpu[row * next_n:(row + 1) * next_n])
+        for token in range(next_n):
+            end = contexts_cpu[row, token].item()
+            check_logits(out[row * next_n + token, :end].cpu(), ref[token, :end], torch.float32)
+    print(f' > SM120 paged MQA fused dims/heads: {dim=}, {heads=}, {page=}, {next_n=}')
 
 
 @test_filter(lambda: get_arch_major() == 12)

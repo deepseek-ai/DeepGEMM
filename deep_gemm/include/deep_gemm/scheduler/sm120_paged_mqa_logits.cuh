@@ -7,12 +7,12 @@
 namespace deep_gemm::sched {
 
 template <uint32_t kNextN, bool kIsVarlen>
-constexpr uint32_t sm120_paged_mqa_next_n_atom() {
+CUTLASS_HOST_DEVICE constexpr uint32_t sm120_paged_mqa_next_n_atom() {
     return kIsVarlen ? 2u : ((kNextN == 3u or kNextN == 4u) ? kNextN : (kNextN >= 2u ? 2u : 1u));
 }
 
 template <uint32_t kNextN, bool kIsVarlen>
-constexpr bool sm120_paged_mqa_pad_odd_n() {
+CUTLASS_HOST_DEVICE constexpr bool sm120_paged_mqa_pad_odd_n() {
     return (not kIsVarlen) and (kNextN % 2u == 1u) and (kNextN >= 5u);
 }
 

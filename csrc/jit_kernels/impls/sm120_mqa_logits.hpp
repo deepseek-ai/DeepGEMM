@@ -463,7 +463,7 @@ static void sm120_fp8_paged_mqa_logits(
     constexpr int num_tma_threads = 128;
     constexpr int num_math_threads = 256;
     const int next_n_atom = sm120_paged_mqa_next_n_atom(next_n, is_varlen);
-    const int num_q_stages = (not is_varlen and (next_n == 3 or next_n == 4)) ? 1 : 2;
+    const int num_q_stages = (next_n_atom > 2) ? 1 : 2;
     const int tile_kv = std::min(block_kv, 64);
     const int num_groups = split_kv / tile_kv;
     DG_HOST_ASSERT(jit->device.get_arch_major() == 12);
@@ -604,7 +604,7 @@ static void sm120_fp4_paged_mqa_logits(
     constexpr int num_tma_threads = 128;
     constexpr int num_math_threads = 256;
     const int next_n_atom = sm120_paged_mqa_next_n_atom(next_n, is_varlen);
-    const int num_q_stages = (not is_varlen and (next_n == 3 or next_n == 4)) ? 1 : 2;
+    const int num_q_stages = (next_n_atom > 2) ? 1 : 2;
     constexpr int num_kv_stages = 3;
     const int tile_kv = std::min(block_kv, 64);
     DG_HOST_ASSERT(jit->device.get_arch_major() == 12);
