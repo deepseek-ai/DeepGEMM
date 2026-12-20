@@ -83,11 +83,13 @@ static void sm120_fp8_mqa_logits(const torch::Tensor& q,
     const int num_sms = deep_gemm::runtime->get_num_sms();
     const bool is_compressed_logits = max_seqlen_k > 0;
     // Pack 3x host BLOCK_Q boxes into a single Q stage with 2 KV stages for
-    // H in {32, 64} (eff_block_q in {12, 6}, fitting 232 regs without spills)
-    // when seq_len spans at least two host Q blocks: keeps the exact 84 KiB
-    // SMEM footprint while cutting DRAM KV reads by 3x at long context.
-    // H=16 already has block_q=8 (q_mult=3 -> 24 Q rows would spill registers).
-    const int q_mult = (num_heads >= 32 and block_q * num_heads == 128 and seq_len >= block_q * 2) ? 3 : 1;
+    // H in {32, 64} (eff_block_q in {12, 6}, fitting 232 math regs without
+    // spills) when seq_len >= 3 * block_q and span_k >= 16384: keeps the
+    // ~82.6 KiB (84.6 kB) SMEM footprint while avoiding short-KV occupancy
+    // loss and padded tail-row waste. H=16 stays on q_mult=1 (block_q=8).
+    const int span_k = is_compressed_logits ? max_seqlen_k : seq_len_kv;
+    const int q_mult = (num_heads >= 32 and block_q * num_heads == 128 and
+                        seq_len >= block_q * 3 and span_k >= 16384) ? 3 : 1;
     const int eff_block_q = block_q * q_mult;
     const int num_q_stages = (q_mult > 1) ? 1 : 2;
     const int num_kv_stages = (q_mult == 3) ? 2 : 3;
@@ -97,7 +99,6 @@ static void sm120_fp8_mqa_logits(const torch::Tensor& q,
     int kv_splits = 1;
     const int num_q_blocks = ceil_div(seq_len, eff_block_q);
     const int max_kv_blocks = ceil_div(seq_len_kv, block_kv);
-    const int span_k = is_compressed_logits ? max_seqlen_k : seq_len_kv;
     if ((num_q_blocks < num_sms or (q_mult > 1 and span_k >= 65536)) and max_kv_blocks > 1) {
         const int base_split_cap = num_sms / std::max(1, num_q_blocks) + 1;
         const int split_cap = (q_mult > 1 and span_k >= 65536)
