@@ -101,6 +101,59 @@ def test_sm120_dense_mqa_contract(fp4, dim, heads):
 
 
 @test_filter(lambda: get_arch_major() == 12)
+@pytest.mark.parametrize('heads', (16, 32, 64))
+@pytest.mark.parametrize('dtype', (torch.float32, torch.bfloat16))
+def test_sm120_dense_mqa_packed_q_and_empty_block(heads, dtype):
+    # Exercises packed Q blocks (eff_block_q in {8, 12, 6}: kQMult=1 for H=16,
+    # kQMult=3 for H in {32, 64}), non-aligned seq_len tail rows, kv_splits > 1
+    # CUDA graph replay, single-SM persistent scheduling with num_q_stages=1
+    # barrier reuse (via set_num_sms(1)), and an all-empty Q block (ke <= ks)
+    # to guard against uint32 span underflow.
+    dim, seq, tokens = 128, 37, 2048
+    q, qsf, qr = mqa_operand((seq, heads, dim), False, 1)
+    kv, _, kr = mqa_operand((tokens, dim), False, 2)
+    kvsf = torch.pow(2.0, (torch.arange(tokens) % 3 - 4).float()).cuda()
+    kr *= kvsf.cpu()[:, None]
+    weights_cpu = ((torch.arange(seq * heads).reshape(seq, heads) % 7 - 3).float() / 8)
+    weights = weights_cpu.cuda()
+    starts = torch.zeros(seq, dtype=torch.int32)
+    ends = torch.full((seq,), tokens, dtype=torch.int32)
+    # Leave a full middle Q block empty with non-zero start > end.
+    starts[12:24] = 65
+    ends[12:24] = 63
+    # Add ragged spans in the remaining rows.
+    starts[0], ends[0] = 0, tokens
+    starts[1], ends[1] = 17, 17
+    starts[-1], ends[-1] = 129, tokens - 3
+    ks, ke = starts.cuda(), ends.cuda()
+    expected = mqa_reference(qr, kr, weights_cpu)
+    width = int((ends - starts).clamp(min=0).max())
+    call = lambda: deep_gemm.fp8_fp4_mqa_logits(
+        (q, qsf), (kv, kvsf), weights, ks, ke, max_seqlen_k=width, logits_dtype=dtype)
+    # Default num_sms exercises kv_splits > 1 and CUDA graph replay.
+    eager, result, mutated = graph_mqa_call(call, weights)
+    # Also force 1 SM so SM 0 executes all num_q_blocks in {5, 4, 7} sequentially,
+    # exercising num_q_stages=1 empty_q/full_q barrier reuse across phases 0 and 1
+    # around the all-empty middle Q block and tail block.
+    old_sms = deep_gemm.get_num_sms()
+    try:
+        deep_gemm.set_num_sms(1)
+        persistent = call()
+    finally:
+        deep_gemm.set_num_sms(old_sms)
+    actual = result.cpu()
+    mutated_cpu = mutated.cpu()
+    for row, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):
+        if end > start:
+            cols = slice(0, end - start)
+            check_logits(actual[row, cols], expected[row, start:end], dtype)
+            check_logits(mutated_cpu[row, cols], expected[row, start:end] * 0.5, dtype)
+            torch.testing.assert_close(eager[row, cols], result[row, cols], rtol=0, atol=0)
+            torch.testing.assert_close(persistent[row, cols], eager[row, cols], rtol=0, atol=0)
+    print(f' > SM120 dense MQA packed Q + empty block: {heads=}, {dtype=}')
+
+
+@test_filter(lambda: get_arch_major() == 12)
 @pytest.mark.parametrize('fp4,page', ((False, 32), (False, 64), (False, 128), (False, 256), (True, 32), (True, 64), (True, 128), (True, 256)))
 @pytest.mark.parametrize('dtype', (torch.float32, torch.bfloat16))
 def test_sm120_paged_mqa_contract(fp4, page, dtype):
