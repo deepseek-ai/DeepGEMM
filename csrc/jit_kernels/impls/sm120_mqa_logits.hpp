@@ -355,6 +355,14 @@ static void __instantiate_kernel() {{
     }
 };
 
+static int sm120_paged_mqa_next_n_atom(const int& next_n, const bool& is_varlen) {
+    if (is_varlen)
+        return 2;
+    if (next_n == 3 or next_n == 4)
+        return next_n;
+    return next_n >= 2 ? 2 : 1;
+}
+
 static void sm120_paged_mqa_logits_metadata(
     const torch::Tensor& context_lens, const torch::Tensor& schedule_metadata,
     const int& batch_size, const int& next_n, const int& block_kv,
@@ -454,17 +462,18 @@ static void sm120_fp8_paged_mqa_logits(
     const int& num_sms, const int& split_kv) {
     constexpr int num_tma_threads = 128;
     constexpr int num_math_threads = 256;
-    constexpr int num_q_stages = 2;
+    const int next_n_atom = sm120_paged_mqa_next_n_atom(next_n, is_varlen);
+    const int num_q_stages = (not is_varlen and (next_n == 3 or next_n == 4)) ? 1 : 2;
     const int tile_kv = std::min(block_kv, 64);
     const int num_groups = split_kv / tile_kv;
-    const int next_n_atom = (is_varlen or next_n >= 2) ? 2 : 1;
     DG_HOST_ASSERT(jit->device.get_arch_major() == 12);
     DG_HOST_ASSERT(block_kv == 32 or block_kv == 64 or block_kv == 128 or block_kv == 256);
     DG_HOST_ASSERT(split_kv == 128 and logits_stride % split_kv == 0);
     // Four 32-row KV groups exceed the 99 KiB SMEM budget with three stages at
-    // 64 heads and paired queries (by 4 bytes). Keep the 64-row path unchanged.
+    // 64 heads and two-stage paired queries (by 4 bytes). Single-stage fused
+    // atoms (next_n in {3, 4}) save 1024 B of weight alignment and fit 3 stages.
     const int num_kv_stages =
-        (block_kv == 32 and num_heads == 64 and (is_varlen or next_n >= 2)) ? 2 : 3;
+        (block_kv == 32 and num_heads == 64 and num_q_stages == 2 and (is_varlen or next_n >= 2)) ? 2 : 3;
 
     const auto tensor_map_q = make_tma_2d_desc(
         q, head_dim, batch_size * next_n * num_heads,
@@ -594,9 +603,10 @@ static void sm120_fp4_paged_mqa_logits(
     const int& num_sms, const int& split_kv) {
     constexpr int num_tma_threads = 128;
     constexpr int num_math_threads = 256;
-    constexpr int num_q_stages = 2, num_kv_stages = 3;
+    const int next_n_atom = sm120_paged_mqa_next_n_atom(next_n, is_varlen);
+    const int num_q_stages = (not is_varlen and (next_n == 3 or next_n == 4)) ? 1 : 2;
+    constexpr int num_kv_stages = 3;
     const int tile_kv = std::min(block_kv, 64);
-    const int next_n_atom = (is_varlen or next_n >= 2) ? 2 : 1;
     DG_HOST_ASSERT(jit->device.get_arch_major() == 12);
     DG_HOST_ASSERT(split_kv == 128 and logits_stride % split_kv == 0);
     DG_HOST_ASSERT(block_kv == 32 or block_kv == 64 or block_kv == 128 or block_kv == 256);

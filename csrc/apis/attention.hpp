@@ -198,7 +198,7 @@ static torch::Tensor get_paged_mqa_logits_metadata(const torch::Tensor& context_
             DG_HOST_ASSERT(indices_tensor.is_contiguous() and indices_tensor.scalar_type() == torch::kInt);
             indices_ptr = indices_tensor.data_ptr<int>();
         }
-        const int next_n_atom = (is_varlen or next_n >= 2) ? 2 : 1;
+        const int next_n_atom = sm120_paged_mqa_next_n_atom(next_n, is_varlen);
         const int num_next_n_atoms = ceil_div(next_n, next_n_atom);
         sm120_paged_mqa_logits_metadata(context_lens, schedule_metadata, batch_size, next_n, 64,
                                         num_sms, is_context_lens_2d, num_next_n_atoms, is_varlen, indices_ptr);

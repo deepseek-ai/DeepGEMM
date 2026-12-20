@@ -6,6 +6,16 @@
 
 namespace deep_gemm::sched {
 
+template <uint32_t kNextN, bool kIsVarlen>
+constexpr uint32_t sm120_paged_mqa_next_n_atom() {
+    return kIsVarlen ? 2u : ((kNextN == 3u or kNextN == 4u) ? kNextN : (kNextN >= 2u ? 2u : 1u));
+}
+
+template <uint32_t kNextN, bool kIsVarlen>
+constexpr bool sm120_paged_mqa_pad_odd_n() {
+    return (not kIsVarlen) and (kNextN % 2u == 1u) and (kNextN >= 5u);
+}
+
 template <uint32_t kAlignedBatchSize, uint32_t SPLIT_KV, uint32_t kNumSMs, bool kIsVarlen = false>
 CUTLASS_GLOBAL __launch_bounds__(32, 1)
 void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t next_n, const bool is_context_lens_2d,
@@ -169,8 +179,8 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
         if constexpr (kIsVarlen) {
             return q_atom_idx;
         } else {
-            static constexpr bool kPadOddN = (not kIsVarlen) and (kNextN % 2 == 1) and (kNextN >= 3);
-            static constexpr uint32_t kNextNAtom = (kIsVarlen or kNextN >= 2) ? 2 : 1;
+            static constexpr uint32_t kNextNAtom = sm120_paged_mqa_next_n_atom<kNextN, kIsVarlen>();
+            static constexpr bool kPadOddN = sm120_paged_mqa_pad_odd_n<kNextN, kIsVarlen>();
             if constexpr (kPadOddN) {
                 return q_atom_idx / kNumNextNAtoms * kNextN + q_atom_idx % kNumNextNAtoms * kNextNAtom;
             } else {

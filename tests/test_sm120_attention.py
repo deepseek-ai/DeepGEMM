@@ -200,6 +200,71 @@ def test_sm120_paged_mqa_page32_smem_edge(varlen):
 
 
 @test_filter(lambda: get_arch_major() == 12)
+@pytest.mark.parametrize('fp4', (False, True))
+@pytest.mark.parametrize('next_n', (3, 4))
+def test_sm120_paged_mqa_fused_single_atom(fp4, next_n):
+    # Exercises next_n in {3, 4} fused single-atom execution at the SM120
+    # boundaries: page=32, heads=64 (boxDim=256 for next_n=4, 100,356 B SMEM
+    # with 3 KV stages), multi-request single-stage Q barrier reuse (both phase
+    # 0 and phase 1 via set_num_sms(1)), multi-split request > 128 tokens with
+    # unaligned max_context_len (157 % 16 != 0), and a zero-context request
+    # skipped strictly between non-empty requests on the same SM.
+    page, dim, heads, pages_per_req, batch = 32, 128, 64, 5, 5
+    pages = batch * pages_per_req
+    max_context_len = 157
+    kv, sf, decoded = mqa_operand((pages * page, dim), fp4, 2)
+    if not fp4:
+        sf = torch.pow(2.0, (torch.arange(pages * page) % 3 - 4).float()).cuda()
+        decoded *= sf.cpu()[:, None]
+    data_bytes = dim // 2 if fp4 else dim
+    page_bytes = page * (data_bytes + 4)
+    stride = (page_bytes + 511) // 512 * 512
+    backing = torch.full((pages * stride + 32,), 19, dtype=torch.uint8, device='cuda')
+    cache = backing.as_strided((pages, page, 1, data_bytes + 4), (stride, data_bytes + 4, data_bytes + 4, 1))
+    for p in range(pages):
+        backing[p * stride:p * stride + page * data_bytes].copy_(
+            kv[p * page:(p + 1) * page].contiguous().view(torch.uint8).reshape(-1))
+        backing[p * stride + page * data_bytes:p * stride + page_bytes].copy_(
+            sf[p * page:(p + 1) * page].contiguous().view(torch.uint8).reshape(-1))
+    table_cpu = torch.arange(batch * pages_per_req, dtype=torch.int32).reshape(batch, pages_per_req)
+    table = table_cpu.cuda()
+    q, qsf, qr = mqa_operand((batch, next_n, heads, dim), fp4, 1)
+    weights_cpu = ((torch.arange(batch * next_n * heads).reshape(batch * next_n, heads) % 7 - 3).float() / 8)
+    weights = weights_cpu.cuda()
+    contexts_cpu = torch.tensor([
+        [max_context_len - (next_n - 1 - t) for t in range(next_n)],
+        [0] * next_n,
+        [page + t for t in range(next_n)],
+        [2 * page - 1 + t for t in range(next_n)],
+        [4 * page + 5 + t for t in range(next_n)],
+    ], dtype=torch.int32)
+    contexts = contexts_cpu.cuda()
+    old_sms = deep_gemm.get_num_sms()
+    try:
+        # Force all 4 non-empty Q atoms (spanning 6 KV splits + mid-SM zero skip)
+        # onto SM 0 so kNumQStages == 1 barrier phase wraparound is exercised.
+        deep_gemm.set_num_sms(1)
+        meta = deep_gemm.get_paged_mqa_logits_metadata(contexts, page, deep_gemm.get_num_sms())
+        # Single-atom fusion packs all next_n tokens of each request into one atom.
+        assert meta[-1, 0].item() == batch
+        for dtype in (torch.float32, torch.bfloat16):
+            call = lambda: deep_gemm.fp8_fp4_paged_mqa_logits(
+                (q, qsf), cache, weights, contexts, table, meta, max_context_len, logits_dtype=dtype)
+            eager, out, mutated = graph_mqa_call(call, weights)
+            for row in range(batch):
+                keys = torch.cat([decoded[p * page:(p + 1) * page] for p in table_cpu[row].tolist()])
+                ref = mqa_reference(qr[row], keys, weights_cpu[row * next_n:(row + 1) * next_n])
+                for token in range(next_n):
+                    end = contexts_cpu[row, token].item()
+                    check_logits(out[row * next_n + token, :end].cpu(), ref[token, :end], dtype)
+                    check_logits(mutated[row * next_n + token, :end].cpu(), ref[token, :end] * 0.5, dtype)
+                    torch.testing.assert_close(eager[row * next_n + token, :end], out[row * next_n + token, :end], rtol=0, atol=0)
+    finally:
+        deep_gemm.set_num_sms(old_sms)
+    print(f' > SM120 paged MQA fused single atom: {fp4=}, {next_n=}')
+
+
+@test_filter(lambda: get_arch_major() == 12)
 @pytest.mark.parametrize('dim,heads,page', ((32, 32, 64), (64, 64, 128)))
 def test_sm120_paged_mqa_metadata_graph(dim, heads, page):
     batch, pages = 7, 6

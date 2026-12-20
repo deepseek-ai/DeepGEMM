@@ -65,8 +65,9 @@ void sm120_fp4_paged_mqa_logits(const uint32_t batch_size,
     DG_STATIC_ASSERT(BLOCK_KV % MMA_M == 0 and kNumMathWarps == kWarpsPerGroup * kNumGroups, "Warp grouping error");
     DG_STATIC_ASSERT(kHeadDim == 128, "FP4 MQA only supports head_dim=128");
 
-    // SMEM sizes (FP4 packed: half data, int32 SF)
-    static constexpr uint32_t kNextNAtom = (kIsVarlen or kNextN >= 2) ? 2 : 1;
+    // SMEM sizes (FP4 packed: half data, int32 SF). Pack non-varlen next_n in
+    // {3, 4} into a single Q atom (1 KV pass instead of 2) with kNumQStages == 1.
+    static constexpr uint32_t kNextNAtom = sched::sm120_paged_mqa_next_n_atom<kNextN, kIsVarlen>();
     static constexpr uint32_t SMEM_Q_SIZE_PER_STAGE = kNextNAtom * kNumHeads * (kHeadDim / 2);
     static constexpr uint32_t SMEM_SF_Q_SIZE_PER_STAGE = kNextNAtom * kNumHeads * sizeof(uint32_t);
     static constexpr uint32_t SMEM_WEIGHT_SIZE_PER_STAGE = kNextNAtom * kNumHeads * sizeof(float);
@@ -156,7 +157,7 @@ void sm120_fp4_paged_mqa_logits(const uint32_t batch_size,
     cudaGridDependencySynchronize();
 
     // Scheduler
-    static constexpr bool kPadOddN = (not kIsVarlen) and (kNextN % 2 == 1) and (kNextN >= 3);
+    static constexpr bool kPadOddN = sched::sm120_paged_mqa_pad_odd_n<kNextN, kIsVarlen>();
     static constexpr uint32_t kNumNextNAtoms = math::constexpr_ceil_div(kNextN, kNextNAtom);
     auto scheduler = sched::SM120PagedMQALogitsScheduler<kNextN, kIsContextLens2D, kIsVarlen, BLOCK_KV, kNumGroups, kNumNextNAtoms>(
         blockIdx.x, batch_size, context_lens, schedule_meta, indices);
@@ -345,8 +346,15 @@ void sm120_fp4_paged_mqa_logits(const uint32_t batch_size,
                         v_1 += __shfl_xor_sync(0xffffffffu, v_1, offset);
                     }
 
-                    logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + g] = static_cast<logits_dtype_t>(v_0);
-                    logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + g + 8] = static_cast<logits_dtype_t>(v_1);
+                    // Coalesce 16 contiguous KV columns onto lanes 0..15 to replace
+                    // 4x redundant stores across lanes t=0..3 with one coalesced write.
+                    const float v0_c = __shfl_sync(0xffffffffu, v_0, (lane_idx & 7u) * 4u);
+                    const float v1_c = __shfl_sync(0xffffffffu, v_1, (lane_idx & 7u) * 4u);
+                    if (lane_idx < 16u) {
+                        const float v_out = (lane_idx < 8u) ? v0_c : v1_c;
+                        logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + lane_idx] =
+                            static_cast<logits_dtype_t>(v_out);
+                    }
                 }
             };
 
