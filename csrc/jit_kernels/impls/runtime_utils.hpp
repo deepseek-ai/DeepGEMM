@@ -372,7 +372,11 @@ static CUtensorMap make_tma_cd_desc(const torch::Tensor& t,
                                     const int& swizzle_mode, const int& swizzle_base = 0,
                                     const bool& allow_tf32 = false) {
     // Swizzling requires the inner box dim to be less or equal than `kSwizzleCDMode`
-    // bytes, so `BLOCK_N * sizeof(T) / kSwizzleCDMode` TMA stores are required
+    // bytes, so `BLOCK_N * sizeof(T) / kSwizzleCDMode` TMA stores are required.
+    // TMA stores write 16-byte aligned row extents, so sliced views with an
+    // unaligned logical row width can overwrite adjacent columns or trap.
+    const auto num_gmem_inner_dim_bytes = static_cast<uint64_t>(shape_n) * static_cast<uint64_t>(t.element_size());
+    DG_HOST_ASSERT(num_gmem_inner_dim_bytes % 16u == 0u);
     return make_tma_2d_desc(t,
                             shape_n, shape_m * num_groups,
                             block_n, block_m,
