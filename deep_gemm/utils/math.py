@@ -1,5 +1,7 @@
-import torch
+import functools as _functools
 from typing import Tuple
+
+import torch
 
 
 def ceil_div(x: int, y: int) -> int:
@@ -141,11 +143,11 @@ def transpose_packed_fp4(a: torch.Tensor) -> torch.Tensor:
     return out.contiguous()
 
 
-def _dequantize_from_fp4_e2m1(x: torch.Tensor) -> torch.Tensor:
-    fp4_values = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=x.device, dtype=torch.float)
-    sign, value_idx = (x & 0x08) != 0, (x & 0x07).to(torch.int)
-    value = fp4_values[value_idx]
-    return torch.where(sign & (value_idx != 0), -value, value)
+@_functools.cache
+def _fp4_e2m1_pairs(device: torch.device) -> torch.Tensor:
+    # Both zero codes decode to +0. The low nibble comes first in K order.
+    values = (0., .5, 1., 1.5, 2., 3., 4., 6., 0., -.5, -1., -1.5, -2., -3., -4., -6.)
+    return torch.tensor([(lo, hi) for hi in values for lo in values], device=device, dtype=torch.float)
 
 
 def unpack_ue8m0_from_int(packed_sf: torch.Tensor) -> torch.Tensor:
@@ -158,13 +160,19 @@ def cast_back_from_fp4(packed: torch.Tensor, sf: torch.Tensor, gran_k: int = 128
     n = n2 * 2
     if use_packed_ue8m0:
         sf = unpack_ue8m0_from_int(sf)
-    unpacked = torch.zeros((m, n), dtype=torch.int8, device=packed.device)
-    unpacked[:, ::2] = packed & 0x0F
-    unpacked[:, 1::2] = (packed >> 4) & 0x0F
-    x_dequantized = _dequantize_from_fp4_e2m1(unpacked)
-    group_idx = torch.arange(n, device=packed.device) // gran_k
-    x_restored = x_dequantized * sf[:, group_idx]
-    return x_restored
+    if sf.size(1) < ceil_div(n, gran_k):
+        raise ValueError("Missing FP4 group scales")
+    pairs = _fp4_e2m1_pairs(packed.device)
+    indices = packed.byte().reshape(-1).int()
+    values = pairs.index_select(0, indices).view(m, n)
+    # Ignore padding in packed scales. The last group may be only partially stored.
+    groups, tail = divmod(n, gran_k)
+    full = values[:, :groups * gran_k].view(m, groups, gran_k)
+    restored = (full * sf[:, :groups, None]).flatten(1)
+    if tail:
+        last = values[:, groups * gran_k:] * sf[:, groups:groups + 1]
+        restored = torch.cat((restored, last), dim=1)
+    return restored
 
 
 def cast_back_from_fp8(x_fp8: torch.Tensor, sf: torch.Tensor, gran_k: int = 128,
