@@ -361,6 +361,7 @@ static void sm90_bf16_bhr_hdr_bhd(const torch::Tensor& tensor_a,
                                                config.storage_config.swizzle_b_mode);
     const int store_block_m = config.storage_config.store_block_m;
     const int store_block_n = config.storage_config.store_block_n;
+    DG_HOST_ASSERT((static_cast<uint64_t>(d) * static_cast<uint64_t>(tensor_d.element_size())) % 16u == 0u);
     const auto tensor_map_cd = make_tma_3d_desc(tensor_d, d, b, h,
                                                 store_block_n, store_block_m, 1,
                                                 tensor_d.stride(0), tensor_d.stride(1),
@@ -415,6 +416,7 @@ static void sm90_bf16_bhd_hdr_bhr(const torch::Tensor& tensor_a,
                                                config.storage_config.swizzle_b_mode);
     const int store_block_m = config.storage_config.store_block_m;
     const int store_block_n = config.storage_config.store_block_n;
+    DG_HOST_ASSERT((static_cast<uint64_t>(r) * static_cast<uint64_t>(tensor_d.element_size())) % 16u == 0u);
     const auto tensor_map_cd = make_tma_3d_desc(tensor_d, r, b, h,
                                                 store_block_n, store_block_m, 1,
                                                 tensor_d.stride(0), tensor_d.stride(1),

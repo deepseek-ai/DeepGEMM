@@ -289,6 +289,7 @@ static void sm90_fp8_bmm(const torch::Tensor& a, const torch::Tensor& sfa,
                          const std::string& compiled_dims) {
     DG_HOST_ASSERT(d.scalar_type() == torch::kBFloat16);
     DG_HOST_ASSERT(major_a == cute::UMMA::Major::K and major_b == cute::UMMA::Major::K);
+    DG_HOST_ASSERT(n % 8 == 0);
 
     const auto desc = GemmDesc {
         .gemm_type = GemmType::Batched,
