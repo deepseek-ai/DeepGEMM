@@ -17,23 +17,29 @@ namespace deep_gemm::epilogue::mega_gate {
 using namespace layout::mega_gate;
 
 CUTLASS_DEVICE float sqrt_softplus(const float& value) {
-    const auto softplus_precise = log1pf(expf(value));
-    const auto softplus = value > 20.0f ? value : softplus_precise;
-    return sqrtf(softplus);
+    // For x < -16, sqrt(log(1 + exp(x))) ~= exp(0.5 * x) within FP32 precision,
+    // avoiding expf(x) underflowing to 0 for x <= -87.34 under FTZ.
+    const bool neg_tail = value < -16.0f;
+    const auto exp_val = expf(neg_tail ? 0.5f * value : value);
+    const auto softplus = value > 20.0f ? value : log1pf(exp_val);
+    return neg_tail ? exp_val : sqrtf(softplus);
 }
 
 template <uint32_t kNumValues>
 CUTLASS_DEVICE void sqrt_softplus(float (&values)[kNumValues]) {
-    float exponentials[kNumValues], softplus[kNumValues];
+    float exponentials[kNumValues];
     #pragma unroll
     for (uint32_t value_idx = 0; value_idx < kNumValues; ++ value_idx)
-        exponentials[value_idx] = expf(values[value_idx]);
+        exponentials[value_idx] = expf(values[value_idx] < -16.0f ? 0.5f * values[value_idx] : values[value_idx]);
+    #pragma unroll
+    for (uint32_t value_idx = 0; value_idx < kNumValues; ++ value_idx) {
+        const auto sp = log1pf(exponentials[value_idx]);
+        const auto non_neg = values[value_idx] > 20.0f ? values[value_idx] : sp;
+        exponentials[value_idx] = values[value_idx] < -16.0f ? exponentials[value_idx] : non_neg;
+    }
     #pragma unroll
     for (uint32_t value_idx = 0; value_idx < kNumValues; ++ value_idx)
-        softplus[value_idx] = log1pf(exponentials[value_idx]);
-    #pragma unroll
-    for (uint32_t value_idx = 0; value_idx < kNumValues; ++ value_idx)
-        values[value_idx] = sqrtf(values[value_idx] > 20.0f ? values[value_idx] : softplus[value_idx]);
+        values[value_idx] = values[value_idx] < -16.0f ? exponentials[value_idx] : sqrtf(exponentials[value_idx]);
 }
 
 template <bool kScoreOnStore, uint32_t kScoreTokenStride,

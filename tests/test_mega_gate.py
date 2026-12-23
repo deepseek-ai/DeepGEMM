@@ -299,6 +299,25 @@ def test_mega_gate_api_contract() -> None:
     topk_idx, topk_weights = run_mega_gate(inputs, make_outputs(inputs, num_topk=num_topk), num_topk=num_topk)
     assert topk_idx.shape == (0, num_topk) and topk_weights.shape == (0, num_topk)
 
+    # Large negative logits (<= -105) must not collapse sqrt_softplus to 0.
+    # Use 0.5-spaced logits that are exact in BF16 when divided by 4096 so top-k has no ties.
+    inputs = make_inputs(8, 4096, 128, with_bias=False, with_physical_map=False)
+    inputs['x'].fill_(-1.0)
+    expert_logits = torch.full((128,), -112.0, dtype=torch.float32, device='cuda')
+    expert_logits[-NUM_TOPK:] = torch.tensor(
+        [-107.5, -107.0, -106.5, -106.0, -105.5, -105.0], dtype=torch.float32, device='cuda')
+    inputs['weight'] = (expert_logits[:, None].neg() / 4096.0).expand(128, 4096).to(torch.bfloat16).contiguous()
+    outputs = make_outputs(inputs, num_topk=NUM_TOPK)
+    logits = run_reference_gemm(inputs)
+    topk_idx, topk_weights = run_mega_gate(inputs, outputs, num_topk=NUM_TOPK)
+    ref_scores = torch.log1p(torch.exp(logits.double())).sqrt().float()
+    expected_topk_idx = torch.arange(128 - NUM_TOPK, 128, dtype=torch.int64, device='cuda').expand(8, -1)
+    assert_check(torch.equal(topk_idx.sort(dim=1).values, expected_topk_idx))
+    ref_topk_scores = ref_scores.gather(1, topk_idx)
+    ref_weights = ref_topk_scores / (ref_topk_scores.sum(dim=1, keepdim=True) + 1e-20) * ROUTED_SCALING_FACTOR
+    assert_check(torch.all(topk_weights > 0).item())
+    assert_check(float(calc_diff(topk_weights, ref_weights)) < 1e-6)
+
     # Deterministic mode never splits K (batch invariance)
     deep_gemm.use_deterministic_algorithms(True)
     try:
