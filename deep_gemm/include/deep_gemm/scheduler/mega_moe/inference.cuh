@@ -184,6 +184,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumSMs, uint32_t kNumRanks,
           uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains,
           uint32_t kNumSharedExperts = 0,
+          bool kDecodeShaped = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -402,7 +403,13 @@ struct MegaMoEScheduler {
         while (true) {
             if (num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves) {
                 // One local L1 task per scheduler; globally this is one CTA-pair wave.
-                -- num_sched_l1_waves;
+                // For decode-shaped small tiles without ring reuse, drain L1 before L2.
+                if constexpr (kDecodeShaped and BLOCK_M <= 64) {
+                    if (num_total_m_blocks > kNumRingBlocks)
+                        -- num_sched_l1_waves;
+                } else {
+                    -- num_sched_l1_waves;
+                }
 
                 // No more L1 tasks
                 if (not get_next_task_idx<kNumL1Clusters>(workspace.get_l1_task_count_ptr(), num_total_m_blocks, m_block_idx, n_cluster_idx)) {

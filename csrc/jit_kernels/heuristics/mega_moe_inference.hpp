@@ -48,6 +48,11 @@ struct MegaMoEInferenceConfig {
     int num_bytes_per_pull;
     int num_pull_tokens;
 
+    // SM103/SM100 specialization flags
+    bool use_simt_pull = false;
+    bool decode_shaped = false;
+    bool use_two_parity = false;
+
     friend std::ostream& operator << (std::ostream& os, const MegaMoEInferenceConfig& config) {
         os << "MegaMoEInferenceConfig("
            << "block_m=" << config.block_m << ", block_n=" << config.block_n << ", block_k=" << config.block_k
@@ -62,7 +67,10 @@ struct MegaMoEInferenceConfig {
            << ", num_non_epilogue_threads=" << config.num_non_epilogue_threads
            << ", num_epilogue_threads=" << config.num_epilogue_threads
            << ", num_bytes_per_pull=" << config.num_bytes_per_pull
-           << ", num_pull_tokens=" << config.num_pull_tokens << ")";
+           << ", num_pull_tokens=" << config.num_pull_tokens
+           << ", use_simt_pull=" << config.use_simt_pull
+           << ", decode_shaped=" << config.decode_shaped
+           << ", use_two_parity=" << config.use_two_parity << ")";
         return os;
     }
 };
@@ -224,11 +232,33 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
     const auto [num_bytes_per_pull, num_pull_tokens] = mega_moe::get_pull_config(
         hidden * get_num_mma_elem_bytes(mma_kind));
 
+    const float num_expected_tokens = static_cast<float>(num_tokens) * num_ranks * num_topk / num_experts;
+    const float num_covered_tokens = num_expected_tokens + std::sqrt(num_expected_tokens);
+    const bool is_sm103 = jit->device.get_arch_major() == 10 and jit->device.get_arch_minor() == 3;
+    // SM103 SIMT register pull: each lane holds `hidden / 512` uint4 vectors.
+    // Up to 5120 (10 vectors/lane) fits in 96 dispatch regs across all tiles; wider rows up to 8192
+    // (16 vectors/lane) need 128 dispatch regs (trimming epilogue to 168), so restrict them to small tiles.
+    const bool use_simt_pull = is_sm103 and mma_kind == MmaKind::MXFP8FP4 and
+                               num_experts_per_rank <= 64 and hidden <= 8192 and hidden % 512 == 0 and
+                               num_pull_tokens == 1 and (hidden <= 5120 or block_m <= 64);
+    // Match `MegaMoEScheduler` decode-shaped small single-block tile rule (`BLOCK_M <= 64`).
+    const bool decode_shaped = num_covered_tokens <= block_m and block_m <= 64;
+    // Static cross-rank 2-parity eligibility (depends only on buffer geometry, identical across all ranks)
+    const bool use_two_parity =
+        mma_kind == MmaKind::MXFP8FP4 and hidden % 512 == 0 and
+        2 * num_experts <= static_cast<int>(layout::inference::MegaMoESignals::kNumMaxExperts) and
+        2 * num_experts_per_rank <= static_cast<int>(layout::inference::MegaMoESignals::kNumMaxExpertsPerRank) and
+        2 * num_ranks <= static_cast<int>(layout::kNumMaxRanks) and
+        static_cast<uint64_t>(2) * num_experts * num_max_tokens_per_rank <= layout::inference::MegaMoESignals::kNumMaxSourceSlots;
+
     // Pipeline
     const auto [num_stages, smem_size] = get_pipeline_config_for_mega_moe_inference(
         SM100ArchSpec::smem_capacity,
         num_experts, hidden,
-        block_m, block_n, block_k, num_bytes_per_pull, num_pull_tokens, store_block_m,
+        block_m, block_n, block_k,
+        use_simt_pull ? 16 : num_bytes_per_pull,
+        use_simt_pull ? 1 : num_pull_tokens,
+        store_block_m,
         sf_block_m, sf_block_n, gran_k,
         num_dispatch_threads / 32, num_epilogue_threads / 32,
         mma_kind);
@@ -241,7 +271,8 @@ static MegaMoEInferenceConfig get_mega_moe_inference_config(
         swizzle_acts_mode, swizzle_weights_mode,
         num_stages, smem_size,
         num_dispatch_threads, num_non_epilogue_threads, num_epilogue_threads,
-        num_bytes_per_pull, num_pull_tokens
+        num_bytes_per_pull, num_pull_tokens,
+        use_simt_pull, decode_shaped, use_two_parity
     );
 
     // Print configs for the first time

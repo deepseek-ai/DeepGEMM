@@ -198,7 +198,8 @@ static void __instantiate_kernel() {{
         {}, {},
         {},
         {}, {},
-        {}, {}
+        {}, {},
+        {}, {}, {}, {}, {}
     >);
 }};
 )", num_max_tokens_per_rank,
@@ -218,7 +219,15 @@ static void __instantiate_kernel() {{
         fast_math ? "true" : "false",
         rms_weights.has_value(),
         to_string(l1_weights.scalar_type()),
-        y.scalar_type() == torch::kFloat ? "float" : "nv_bfloat16"));
+        y.scalar_type() == torch::kFloat ? "float" : "nv_bfloat16",
+        config.use_simt_pull ? "true" : "false",
+        config.decode_shaped ? "true" : "false",
+        config.use_two_parity ? "true" : "false",
+        (config.use_two_parity and not rms_weights.has_value() and
+         y.scalar_type() != torch::kFloat and
+         config.block_m <= 32 and num_tokens <= 128 and num_tokens <= num_max_tokens_per_rank / 2 and
+         deep_jit::get_env<int>("DG_MEGA_MOE_DECODE_SENTINEL", 1) != 0) ? "true" : "false",
+        (config.use_two_parity and config.block_m <= 32 and num_tokens <= 32) ? "true" : "false"));
 
     // Launch
     jit->launch(
