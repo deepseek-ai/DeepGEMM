@@ -17,7 +17,8 @@ from utils import (
 )
 
 from generators import (
-    KernelType, QuantConfig, get_ue8m0_usage,
+    KernelType, MajorTypeAB, QuantConfig, get_ue8m0_usage,
+    cast_fp8_fp4_with_major, grouped_cast_fp8_fp4_with_major,
     enumerate_normal, enumerate_m_grouped_contiguous, enumerate_m_grouped_masked, enumerate_k_grouped_contiguous,
     enumerate_k_grouped_contiguous_test_variants,
     generate_normal, generate_m_grouped_contiguous, generate_m_grouped_masked, generate_k_grouped_contiguous,
@@ -206,6 +207,34 @@ def test_m_grouped_gemm_contiguous() -> None:
               f'{2 * m * n * k / t / 1e12:4.0f} TFLOPS | '
               f'{count_bytes(a, b, d) / 1e9 / t:4.0f} GB/s')
     print()
+
+
+def test_m_grouped_fp8_fp4_psum_tails() -> None:
+    if get_arch_major() != 10:
+        return
+
+    # Both groups end with a 16-row remainder after the last full 32-row store.
+    previous = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    try:
+        deep_gemm.set_mk_alignment_for_contiguous_layout(256)
+        a = torch.randn((512, 512), device='cuda', dtype=torch.bfloat16)
+        b = torch.randn((2, 256, 512), device='cuda', dtype=torch.bfloat16)
+        ends = torch.tensor([48, 256 + 80], device='cuda', dtype=torch.int32)
+        valid = torch.arange(256, device='cuda')[None, :] < torch.tensor([[48], [80]], device='cuda')
+        valid = valid.flatten()
+        a[~valid] = 0
+        a = cast_fp8_fp4_with_major(a, MajorTypeAB.KMajor, 128, is_fp4=False, use_ue8m0=True)
+        b = grouped_cast_fp8_fp4_with_major(b, MajorTypeAB.KMajor, 32, is_fp4=True, use_ue8m0=True)
+        outputs = []
+        for zero_pad in (True, False):
+            d = torch.full((512, 256), float('nan'), device='cuda', dtype=torch.bfloat16)
+            deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                a, b, d, ends, recipe_a=(1, 128), recipe_b=(1, 32),
+                use_psum_layout=True, ensure_zero_padding=zero_pad)
+            outputs.append(d[valid])
+        assert_check(torch.equal(*outputs), 'Padded and unpadded PSUM tails differ')
+    finally:
+        deep_gemm.set_mk_alignment_for_contiguous_layout(previous)
 
 
 def test_m_grouped_gemm_masked() -> None:
@@ -446,5 +475,6 @@ if __name__ == '__main__':
 
     test_gemm()
     test_m_grouped_gemm_contiguous()
+    test_m_grouped_fp8_fp4_psum_tails()
     test_m_grouped_gemm_masked()
     test_k_grouped_gemm_contiguous()

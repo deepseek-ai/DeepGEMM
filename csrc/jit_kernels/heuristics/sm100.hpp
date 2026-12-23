@@ -169,7 +169,15 @@ struct SM100ArchSpec {
         // Load/store block sizes (w/o consideration of swizzling atoms, w/ consideration of loop atoms)
         const auto load_block_m = layout.block_m / layout.cluster_n;
         const auto load_block_n = layout.block_n / layout.cluster_m;
-        const auto store_block_m = layout.swap_ab ? umma_step_n : std::min(layout_ad_m, layout.block_m);
+        // Unpadded PSUM tails are only aligned to 16 rows. For full tiles, wider
+        // stores halve the epilogue iterations at the cost of 8 KiB more SMEM.
+        const bool full_m_tiles = desc.gemm_type == GemmType::MGroupedContiguous or
+                                  desc.gemm_type == GemmType::MGroupedMasked or
+                                  (desc.gemm_type == GemmType::MGroupedContiguousWithPsumLayout and desc.ensure_zero_padding);
+        const bool wide_store = full_m_tiles and desc.a_dtype == torch::kFloat8_e4m3fn and
+                                desc.b_dtype == kPackedFP4 and desc.cd_dtype == torch::kBFloat16 and
+                                (layout.block_m == 256 or (layout.block_m == 128 and desc.k <= 1024));
+        const auto store_block_m = layout.swap_ab ? (wide_store ? 32 : umma_step_n) : std::min(layout_ad_m, layout.block_m);
         const auto store_block_n = layout.block_n;
 
         // Decide swizzling by the inner dim

@@ -25,7 +25,7 @@ template <cute::UMMA::Major kMajorA, cute::UMMA::Major kMajorB,
           uint32_t kGranKA, uint32_t kGranKB, uint32_t kKAlignment,
           uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
-          uint32_t kNumGroups,
+          uint32_t kNumGroups, uint32_t STORE_BLOCK_M,
           uint32_t kSwizzleAMode, uint32_t kSwizzleBMode, uint32_t kSwizzleCDMode,
           uint32_t kNumStages, uint32_t kNumTMAStoreStages,
           uint32_t kNumNonEpilogueThreads, uint32_t kNumEpilogueThreads,
@@ -106,7 +106,8 @@ sm100_fp8_fp4_gemm_1d1d_impl(int* grouped_layout,
     DG_STATIC_ASSERT(kNumTMAStoreStages == 1 or kNumTMAStoreStages == 2, "Invalid number of TMA store stages");
     // NOTES: To maximize epilogue threads utilization, process an entire BLOCK_N
     //        per store stage for swap-AB cases, and an entire BLOCK_M for non-swap cases
-    constexpr uint32_t STORE_BLOCK_M =        kSwapAB ? 16      : cute::min<uint32_t>(BLOCK_M, LAYOUT_AD_M);
+    DG_STATIC_ASSERT(kGemmType != GemmType::MGroupedContiguousWithPsumLayout or kEnsureZeroPadding or STORE_BLOCK_M == 16,
+                     "Unpadded PSUM tails require 16-row stores");
     constexpr uint32_t STORE_BLOCK_N =        kSwapAB ? BLOCK_N : kSwizzleCDMode / sizeof(cd_dtype_t);
     constexpr uint32_t kNumUMMAStoreThreads = kSwapAB ? kNumEpilogueThreads: STORE_BLOCK_M;
     DG_STATIC_ASSERT(kNumUMMAStoreThreads % 32 == 0, "Invalid store block M");
