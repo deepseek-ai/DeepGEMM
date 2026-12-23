@@ -174,9 +174,10 @@ struct SM100ArchSpec {
         const bool full_m_tiles = desc.gemm_type == GemmType::MGroupedContiguous or
                                   desc.gemm_type == GemmType::MGroupedMasked or
                                   (desc.gemm_type == GemmType::MGroupedContiguousWithPsumLayout and desc.ensure_zero_padding);
-        const bool wide_store = full_m_tiles and desc.a_dtype == torch::kFloat8_e4m3fn and
-                                desc.b_dtype == kPackedFP4 and desc.cd_dtype == torch::kBFloat16 and
-                                (layout.block_m == 256 or (layout.block_m == 128 and desc.k <= 1024));
+        // Limit BM128 to eight mainloop iterations. MXF4 processes 256 K elements per iteration.
+        const bool wide_store = full_m_tiles and desc.kernel_type == KernelType::Kernel1D1D and
+                                desc.cd_dtype == torch::kBFloat16 and
+                                (layout.block_m == 256 or (layout.block_m == 128 and desc.k <= 8 * layout.block_k));
         const auto store_block_m = layout.swap_ab ? (wide_store ? 32 : umma_step_n) : std::min(layout_ad_m, layout.block_m);
         const auto store_block_n = layout.block_n;
 

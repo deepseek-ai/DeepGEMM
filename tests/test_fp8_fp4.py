@@ -223,16 +223,18 @@ def test_m_grouped_fp8_fp4_psum_tails() -> None:
         valid = torch.arange(256, device='cuda')[None, :] < torch.tensor([[48], [80]], device='cuda')
         valid = valid.flatten()
         a[~valid] = 0
-        a = cast_fp8_fp4_with_major(a, MajorTypeAB.KMajor, 128, is_fp4=False, use_ue8m0=True)
-        b = grouped_cast_fp8_fp4_with_major(b, MajorTypeAB.KMajor, 32, is_fp4=True, use_ue8m0=True)
-        outputs = []
-        for zero_pad in (True, False):
-            d = torch.full((512, 256), float('nan'), device='cuda', dtype=torch.bfloat16)
-            deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
-                a, b, d, ends, recipe_a=(1, 128), recipe_b=(1, 32),
-                use_psum_layout=True, ensure_zero_padding=zero_pad)
-            outputs.append(d[valid])
-        assert_check(torch.equal(*outputs), 'Padded and unpadded PSUM tails differ')
+        for fp4_a, fp4_b in ((False, False), (False, True), (True, False), (True, True)):
+            gran_a, gran_b = 32 if fp4_a else 128, 32 if fp4_b else 128
+            qa = cast_fp8_fp4_with_major(a, MajorTypeAB.KMajor, gran_a, is_fp4=fp4_a, use_ue8m0=True)
+            qb = grouped_cast_fp8_fp4_with_major(b, MajorTypeAB.KMajor, gran_b, is_fp4=fp4_b, use_ue8m0=True)
+            outputs = []
+            for zero_pad in (True, False):
+                d = torch.full((512, 256), float('nan'), device='cuda', dtype=torch.bfloat16)
+                deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                    qa, qb, d, ends, recipe_a=(1, gran_a), recipe_b=(1, gran_b),
+                    use_psum_layout=True, ensure_zero_padding=zero_pad)
+                outputs.append(d[valid])
+            assert_check(torch.equal(*outputs), f'Padded and unpadded PSUM tails differ: {fp4_a=}, {fp4_b=}')
     finally:
         deep_gemm.set_mk_alignment_for_contiguous_layout(previous)
 
