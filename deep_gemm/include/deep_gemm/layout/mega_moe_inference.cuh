@@ -77,6 +77,11 @@ struct alignas(128) MegaMoESignals {
     uint32_t shared_l1_task_count[kNumDeviceLocalityDomains];
     uint32_t shared_l2_task_count[kNumDeviceLocalityDomains];
 
+    // Persistent 2-parity state (fits inside existing padding before alignas(128) combine_ready_count)
+    uint32_t decode_parity;
+    uint32_t sentinel_combine_cnt[2];
+    uint32_t combine_dirty;
+
     // Each invocation subtracts one locally and adds one remotely after L2 writes; ready at zero.
     alignas(128) uint64_t combine_ready_count[kNumMaxRanks];
 
@@ -111,6 +116,9 @@ struct Workspace {
 
     // Full-pool span used by non-ring token metadata
     uint32_t num_max_pool_tokens;
+
+    // Active cross-rank parity bank (0/1 alternating when 2-parity is active)
+    uint32_t parity = 0;
 
     Workspace() = default;
 
@@ -176,7 +184,7 @@ struct Workspace {
 
     CUTLASS_DEVICE
     uint64_t* get_combine_ready_count_ptr(const uint32_t& peer_rank_idx = 0) const {
-        return signals->combine_ready_count + peer_rank_idx;
+        return signals->combine_ready_count + parity * num_ranks + peer_rank_idx;
     }
 
     CUTLASS_DEVICE
@@ -200,6 +208,21 @@ struct Workspace {
     }
 
     CUTLASS_DEVICE
+    uint32_t* get_decode_parity_ptr() const {
+        return &signals->decode_parity;
+    }
+
+    CUTLASS_DEVICE
+    uint32_t* get_sentinel_combine_cnt_ptr(const uint32_t& p) const {
+        return signals->sentinel_combine_cnt + p;
+    }
+
+    CUTLASS_DEVICE
+    uint32_t* get_combine_dirty_ptr() const {
+        return &signals->combine_dirty;
+    }
+
+    CUTLASS_DEVICE
     uint64_t* get_expert_send_count_ptr(const uint32_t& expert_idx = 0) const {
         return signals->expert_send_count + expert_idx;
     }
@@ -207,12 +230,12 @@ struct Workspace {
     CUTLASS_DEVICE
     uint64_t* get_expert_recv_count_ptr(
         const uint32_t& rank_idx = 0, const uint32_t& expert_idx = 0) const {
-        return signals->expert_recv_count + expert_idx * num_ranks + rank_idx;
+        return signals->expert_recv_count + parity * num_experts + expert_idx * num_ranks + rank_idx;
     }
 
     CUTLASS_DEVICE
     uint64_t* get_expert_recv_count_sum_ptr(const uint32_t& expert_idx = 0) const {
-        return signals->expert_recv_count_sum + expert_idx;
+        return signals->expert_recv_count_sum + parity * num_experts_per_rank + expert_idx;
     }
 
     CUTLASS_DEVICE
@@ -244,7 +267,7 @@ struct Workspace {
     CUTLASS_DEVICE
     uint32_t* get_src_token_topk_idx_ptr(
         const uint32_t& expert_idx = 0, const uint32_t& rank_idx = 0, const uint32_t& token_idx = 0) const {
-        const auto offset = (expert_idx * num_ranks + rank_idx) * num_max_tokens_per_rank + token_idx;
+        const auto offset = (static_cast<uint64_t>(parity) * num_experts + expert_idx * num_ranks + rank_idx) * num_max_tokens_per_rank + token_idx;
         return signals->source_token_topk_idx + offset;
     }
 
