@@ -27,6 +27,7 @@ static void sm100_tf32_hc_prenorm_gemm(const torch::Tensor& a,
     DG_HOST_ASSERT(n <= block_n);
     DG_HOST_ASSERT(n <= 128 and n % 8 == 0);
     DG_HOST_ASSERT(k % block_k == 0);
+    DG_HOST_ASSERT(num_splits >= 1 and num_splits <= k / block_k);
 
     const auto swizzle_cd_mode = get_swizzle_mode(block_n, sizeof(float));
     const auto tensor_map_a = make_tma_a_desc(cute::UMMA::Major::K, a, m, k,
