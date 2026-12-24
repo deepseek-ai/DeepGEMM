@@ -423,6 +423,7 @@ sm100_bf16_mega_moe_inference_impl(
             if (target > 0) {
                 const auto empty_ptr = workspace.get_l1_empty_count_ptr(pool_block_idx % kNumRingBlocks);
                 while (ptx::ld_acq(empty_ptr) < target);
+                ptx::fence_async_global();
             }
         };
         const auto batched_pull = [&]() {
@@ -984,6 +985,7 @@ sm100_bf16_mega_moe_inference_impl(
                     const auto l2_empty_ptr = workspace.get_l2_empty_count_ptr(ring_block_idx);
                     const auto num_expected_blocks = (L2_SHAPE_N / BLOCK_N) * (pool_block_idx / kNumRingBlocks);
                     while (ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
+                    ptx::fence_async_global();
                 }
 
                 // Unified L1 epilogue: SwiGLU in-place using granularity 8 interleaved weights
@@ -1118,7 +1120,7 @@ sm100_bf16_mega_moe_inference_impl(
                         L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
 
                         // Increment L1 empty count for this physical slot (one per N block)
-                        ptx::red_add(
+                        ptx::red_add_rel(
                             workspace.get_l1_empty_count_ptr(ring_block_idx), 1u);
                     }
                 }
@@ -1127,7 +1129,7 @@ sm100_bf16_mega_moe_inference_impl(
                 // Increment L2 empty count for this physical slot (one per N block)
                 if (not task_info.is_shared()) {
                     if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                        ptx::red_add(
+                        ptx::red_add_rel(
                             workspace.get_l2_empty_count_ptr(ring_block_idx), 1u);
                     }
                     __syncwarp();
