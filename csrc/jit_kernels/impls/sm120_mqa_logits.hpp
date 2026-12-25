@@ -17,7 +17,7 @@ public:
         int num_heads, head_dim;
         bool is_compressed_logits;
         int num_q_stages, num_kv_stages;
-        int block_q, block_kv;
+        int block_q, q_mult, block_kv;
         int* cu_seq_len_k_start;
         int* cu_seq_len_k_end;
         void* logits;
@@ -40,12 +40,12 @@ using namespace deep_gemm;
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&sm120_fp8_mqa_logits<
         {}, {}, {},
-        {}, {}, {}, {},
+        {}, {}, {}, {}, {},
         {}, {}, {}, {}
     >);
 }};
 )", args.num_heads, args.head_dim, args.is_compressed_logits,
-    args.block_q, args.block_kv, args.num_q_stages, args.num_kv_stages,
+    args.block_q, args.q_mult, args.block_kv, args.num_q_stages, args.num_kv_stages,
     args.launch_args.blocks,
     args.num_tma_threads, args.num_math_threads, to_string(args.logits_dtype));
     }
@@ -54,11 +54,12 @@ static void __instantiate_kernel() {{
     static void launch_impl(const Kernel& kernel, const Args& args) {
         jit->launch(kernel, {
             .num_smem_bytes = args.launch_args.smem,
-            .grid_dim = dim3(args.launch_args.blocks, args.kv_splits, 1),
+            .grid_dim = dim3(args.launch_args.blocks, args.q_mult > 1 ? 1 : args.kv_splits, 1),
             .block_dim = dim3(args.launch_args.threads, 1, 1),
         },
             static_cast<uint32_t>(args.seq_len), static_cast<uint32_t>(args.seq_len_kv),
             static_cast<uint32_t>(args.max_seqlen_k), static_cast<uint32_t>(args.stride_logits),
+            static_cast<uint32_t>(args.kv_splits),
             args.cu_seq_len_k_start, args.cu_seq_len_k_end, args.logits,
             args.tensor_map_q, args.tensor_map_kv,
             args.tensor_map_kv_scales, args.tensor_map_weights);
@@ -78,19 +79,31 @@ static void sm120_fp8_mqa_logits(const torch::Tensor& q,
                                  const int& num_heads, const int& head_dim,
                                  const int& block_q, const int& block_kv) {
     constexpr int num_tma_threads = 128;
-    constexpr int num_q_stages = 2, num_kv_stages = 3;
     constexpr int num_math_threads = 256;
     const int num_sms = deep_gemm::runtime->get_num_sms();
     const bool is_compressed_logits = max_seqlen_k > 0;
+    // Pack 3x host BLOCK_Q boxes into a single Q stage with 2 KV stages for
+    // H in {32, 64} (eff_block_q in {12, 6}, fitting 232 math regs without
+    // spills) when seq_len >= 3 * block_q and span_k >= 16384: keeps the
+    // ~82.6 KiB (84.6 kB) SMEM footprint while avoiding short-KV occupancy
+    // loss and padded tail-row waste. H=16 stays on q_mult=1 (block_q=8).
+    const int span_k = is_compressed_logits ? std::min(max_seqlen_k, seq_len_kv) : seq_len_kv;
+    const int q_mult = (num_heads >= 32 and block_q * num_heads == 128 and
+                        seq_len >= block_q * 3 and span_k >= 16384) ? 3 : 1;
+    const int eff_block_q = block_q * q_mult;
+    const int num_q_stages = (q_mult > 1) ? 1 : 2;
+    const int num_kv_stages = (q_mult > 1) ? 2 : 3;
 
-    // Split the KV range only when Q blocks underfill SM120. The split blocks
-    // write disjoint output columns, so no reduction or atomic is needed.
+    // Split the KV range to maximize persistent SM wave utilization. Disjoint
+    // KV splits write disjoint output columns, so no reduction/atomic is needed.
     int kv_splits = 1;
-    const int num_q_blocks = ceil_div(seq_len, block_q);
+    const int num_q_blocks = ceil_div(seq_len, eff_block_q);
     const int max_kv_blocks = ceil_div(seq_len_kv, block_kv);
-    if (num_q_blocks < num_sms and max_kv_blocks > 1) {
-        const int max_splits = std::max(
-            1, std::min(num_sms / std::max(1, num_q_blocks) + 1, max_kv_blocks / 4));
+    if ((num_q_blocks < num_sms or (q_mult > 1 and span_k >= 65536)) and max_kv_blocks > 1) {
+        const int base_split_cap = num_sms / std::max(1, num_q_blocks) + 1;
+        const int split_cap = (q_mult > 1 and span_k >= 65536)
+            ? std::max(16, base_split_cap) : base_split_cap;
+        const int max_splits = std::max(1, std::min(split_cap, max_kv_blocks / 4));
         double best_cost = 1e30;
         for (int s = 1; s <= max_splits; ++s) {
             const int waves = ceil_div(num_q_blocks * s, num_sms);
@@ -119,9 +132,9 @@ static void sm120_fp8_mqa_logits(const torch::Tensor& q,
 
     int smem_size = 0;
     const int smem_q_size_per_stage =
-        block_q * num_heads * head_dim * static_cast<int>(q.element_size());
+        eff_block_q * num_heads * head_dim * static_cast<int>(q.element_size());
     const int smem_weight_size_per_stage =
-        block_q * num_heads * static_cast<int>(weights.element_size());
+        eff_block_q * num_heads * static_cast<int>(weights.element_size());
     const int smem_kv_size_per_stage =
         block_kv * head_dim * static_cast<int>(kv.element_size());
     const int kv_scale_size_per_stage =
@@ -130,8 +143,10 @@ static void sm120_fp8_mqa_logits(const torch::Tensor& q,
     smem_size += num_kv_stages * smem_kv_size_per_stage;
     smem_size += num_q_stages * smem_weight_size_per_stage;
     smem_size += num_kv_stages * kv_scale_size_per_stage;
+    if (q_mult > 1)
+        smem_size += num_q_stages * eff_block_q * 2 * static_cast<int>(sizeof(uint32_t));
     smem_size += (num_q_stages * 2 + num_kv_stages * 2) * 8;
-    smem_size += 4;
+    smem_size += 8;
     DG_HOST_ASSERT(smem_size <= SM120ArchSpec::smem_capacity);
 
     const SM120FP8MQALogitsRuntime::Args args = {
@@ -141,7 +156,7 @@ static void sm120_fp8_mqa_logits(const torch::Tensor& q,
         .num_heads = num_heads, .head_dim = head_dim,
         .is_compressed_logits = is_compressed_logits,
         .num_q_stages = num_q_stages, .num_kv_stages = num_kv_stages,
-        .block_q = block_q, .block_kv = block_kv,
+        .block_q = block_q, .q_mult = q_mult, .block_kv = block_kv,
         .cu_seq_len_k_start = cu_seq_len_k_start.data_ptr<int>(),
         .cu_seq_len_k_end = cu_seq_len_k_end.data_ptr<int>(),
         .logits = logits.data_ptr(),
