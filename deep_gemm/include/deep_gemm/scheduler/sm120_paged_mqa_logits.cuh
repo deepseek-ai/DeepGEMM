@@ -7,14 +7,9 @@
 namespace deep_gemm::sched {
 
 // With two atoms per request (next_n of 3 or 4), the metadata kernel can put the two atoms of a KV split next to each
-// other. An SM then computes both in one pass over the split instead of reading the KV cache twice. It sets this mark
-// in the KV index of every SM start entry (0..kNumSMs - 1; the trailing sentinel is unmarked), so the main kernel
-// always follows the order of the metadata it is given.
-// Joining needs enough work per SM (16 atom-splits = 8 KV splits * 2 atoms) and per active request (32 KV splits);
-// otherwise all splits of an atom stay together.
+// other. An SM then loads the split once and scores all tokens of the request with it. The metadata kernel sets this
+// mark in the KV index of every SM entry, and the main kernel follows it.
 static constexpr uint32_t kSM120PagedMQAJoinedMark = 1u << 31;
-static constexpr uint32_t kSM120PagedMQAMinSplitsPerSMToJoin = 16;
-static constexpr uint32_t kSM120PagedMQAMinSplitsPerRequestToJoin = 32;
 
 template <uint32_t kAlignedBatchSize, uint32_t SPLIT_KV, uint32_t kNumSMs, bool kIsVarlen = false>
 CUTLASS_GLOBAL __launch_bounds__(32, 1)
@@ -56,10 +51,8 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
         num_items = batch_size;
     }
 
-    // Compute num_segs, active/long request counts, and prefix sum
+    // Compute num_segs and prefix sum
     uint32_t sum = 0;
-    uint32_t non_empty_reqs = 0;
-    uint32_t long_reqs = 0;
     #pragma unroll 16
     for (uint32_t k = 0; k < kAlignedBatchSize / 32; ++ k) {
         const uint32_t q_idx = k * 32 + lane_idx;
@@ -72,10 +65,6 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
             context_len = (q_idx < batch_size ? context_lens[lens_idx] : 0);
         }
         uint32_t x = math::ceil_div(context_len, SPLIT_KV);
-        if constexpr (not kIsVarlen) {
-            non_empty_reqs += __popc(__ballot_sync(0xffffffff, x > 0));
-            long_reqs += __popc(__ballot_sync(0xffffffff, x >= kSM120PagedMQAMinSplitsPerRequestToJoin));
-        }
         #pragma unroll
         for (uint32_t offset = 1; offset < 32; offset <<= 1) {
             const uint32_t y = __shfl_up_sync(0xffffffff, x, offset);
@@ -129,10 +118,22 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
         }
         const uint32_t q = total / kNumSMs, r = total % kNumSMs;
         const uint32_t pivot = kNumSMs - r;
-        const bool is_joined = num_next_n_atoms == 2 and
-                               total >= kSM120PagedMQAMinSplitsPerSMToJoin * kNumSMs and
-                               sum >= kSM120PagedMQAMinSplitsPerRequestToJoin * non_empty_reqs and
-                               long_reqs * 2 >= non_empty_reqs;
+
+        // Joining the atoms pays if every SM has enough segments. With fewer, it was up to 12% slower when the KV cache
+        // was not in L2. It also needs an SM to get only a few requests, because the queries of the next request are
+        // loaded after the current one is done. So any q / 8 + 1 requests in a row must fill one SM.
+        bool is_joined = num_next_n_atoms == 2 and q >= 48;
+        if (is_joined) {
+            const uint32_t num_reqs = q / 8 + 1;
+            for (uint32_t i = lane_idx; i + num_reqs < batch_size; i += 32) {
+                const uint32_t begin = prefix_sum[i], end = prefix_sum[i + num_reqs];
+                // Empty requests at both ends of the batch do not matter
+                if (begin > 0 and end < sum and (end - begin) * num_next_n_atoms < q)
+                    is_joined = false;
+            }
+            is_joined = __all_sync(0xffffffff, is_joined);
+        }
+
         for (uint32_t sm_idx = lane_idx; sm_idx < kNumSMs; sm_idx += 32) {
             uint32_t seg_starts = sm_idx * q + (sm_idx > pivot ? sm_idx - pivot : 0);
             uint32_t lo = 0, hi = batch_size;
@@ -191,7 +192,7 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
     uint32_t current_advance;
     uint32_t last_advance;
 
-    // Joined atoms: grid-uniform flag decoded from bit 31 of schedule_meta[:, 1]
+    // Whether the two atoms of a KV split follow each other, see `kSM120PagedMQAJoinedMark`
     static constexpr bool kCanJoin = not kIsVarlen and kNumNextNAtoms == 2;
     bool is_joined;
 
@@ -250,15 +251,8 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
         const auto current_pack = reinterpret_cast<const uint2*>(schedule_meta)[sm_idx];
         const auto end_pack = reinterpret_cast<const uint2*>(schedule_meta)[sm_idx + 1];
         is_joined = kCanJoin and (current_pack.y & kSM120PagedMQAJoinedMark) != 0;
-        current_q_atom_idx = current_pack.x;
-        end_q_atom_idx = end_pack.x;
-        if constexpr (kCanJoin) {
-            current_kv_idx = (current_pack.y & ~kSM120PagedMQAJoinedMark) * kNumBlocksPerSplit;
-            end_kv_idx = (end_pack.y & ~kSM120PagedMQAJoinedMark) * kNumBlocksPerSplit;
-        } else {
-            current_kv_idx = current_pack.y * kNumBlocksPerSplit;
-            end_kv_idx = end_pack.y * kNumBlocksPerSplit;
-        }
+        current_q_atom_idx = current_pack.x, current_kv_idx = (current_pack.y & ~kSM120PagedMQAJoinedMark) * kNumBlocksPerSplit;
+        end_q_atom_idx = end_pack.x, end_kv_idx = (end_pack.y & ~kSM120PagedMQAJoinedMark) * kNumBlocksPerSplit;
 
         // Empty metadata ranges may carry the one-past-the-end sentinel (notably
         // all-zero varlen context lengths). Do not dereference context_lens or
@@ -266,18 +260,8 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
         current_advance = 1;
         current_num_kv = 0;
         last_advance = 1;
-        if (not (current_q_atom_idx == end_q_atom_idx and current_kv_idx == end_kv_idx)) {
-            if constexpr (kCanJoin) {
-                if (is_joined) {
-                    if (exist_joined_q_atom_idx(current_q_atom_idx))
-                        refresh_num_kv_and_advance(current_q_atom_idx);
-                } else if (exist_q_atom_idx(current_q_atom_idx)) {
-                    refresh_num_kv_and_advance(current_q_atom_idx);
-                }
-            } else if (exist_q_atom_idx(current_q_atom_idx)) {
-                refresh_num_kv_and_advance(current_q_atom_idx);
-            }
-        }
+        if (is_joined or exist_q_atom_idx(current_q_atom_idx))
+            refresh_num_kv_and_advance(current_q_atom_idx);
     }
 
     // Whether num_kv should be refreshed after advancing to q_atom_idx.
