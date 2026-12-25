@@ -422,7 +422,7 @@ void sm120_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                             const uint32_t col = kv_start + kv_block_idx * BLOCK_KV + warp_idx * MMA_M + lane_idx;
                             const auto q_offset = q_row * static_cast<uint64_t>(stride_logits);
                             const auto store_cs = [](logits_dtype_t* ptr, float val) {
-                                if constexpr (std::is_same_v<logits_dtype_t, float>) {
+                                if constexpr (cute::is_same_v<logits_dtype_t, float>) {
                                     __stcs(ptr, val);
                                 } else {
                                     DG_STATIC_ASSERT(sizeof(logits_dtype_t) == sizeof(uint16_t),

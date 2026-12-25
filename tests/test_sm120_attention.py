@@ -158,9 +158,11 @@ def test_sm120_dense_mqa_packed_q_and_empty_block(heads, dtype):
 @test_filter(lambda: get_arch_major() == 12)
 @pytest.mark.parametrize('heads', (32, 64))
 def test_sm120_dense_mqa_long_span_ragged_splits(heads):
-    # Exercises span_k >= 65536 (split_cap >= 16) with ragged spans where most
-    # Q blocks are short or empty, verifying zero-work split skipping on kNumQStages=1.
-    dim, seq, tokens = 128, 24, 65536
+    # Exercises span_k >= 65536 (split_cap >= 16) with ragged spans where some
+    # Q blocks are empty or shorter than kv_splits, verifying zero-work split
+    # skipping on kNumQStages=1. With seq=36 (num_q_blocks in {3, 6}) and
+    # num_sms=7, base_split_cap is {3, 2} while split_cap=16 picks kv_splits=7.
+    dim, seq, tokens = 128, 36, 65536
     q, qsf, qr = mqa_operand((seq, heads, dim), False, 3)
     kv, _, kr = mqa_operand((tokens, dim), False, 4)
     kvsf = torch.pow(2.0, (torch.arange(tokens) % 3 - 4).float()).cuda()
@@ -169,23 +171,25 @@ def test_sm120_dense_mqa_long_span_ragged_splits(heads):
     weights = weights_cpu.cuda()
     starts = torch.zeros(seq, dtype=torch.int32)
     ends = torch.full((seq,), 256, dtype=torch.int32)
-    # Row 0 spans the full 65536 window -> span_k = 65536, split_cap >= 16;
-    # rows 12..17 are completely empty; remaining rows are short (many zero-work splits).
-    ends[0] = tokens
-    starts[12:18] = 500
-    ends[12:18] = 400
-    starts[-1], ends[-1] = tokens - 300, tokens - 1
+    # Rows 0..11 are empty (leading empty Q blocks skipped by every SM);
+    # row 12 spans full 65536 (7 active splits); rows 18..23 stay [0, 256)
+    # (2 active + 5 zero-work splits for H=64); rows 24..35 cover only 3 KV
+    # blocks near the end (3 active + 4 zero-work splits for both H=32, 64).
+    starts[:12] = 500
+    ends[:12] = 400
+    ends[12] = tokens
+    starts[24:] = tokens - 300
+    ends[24:] = tokens - 1
     ks, ke = starts.cuda(), ends.cuda()
     old_sms = deep_gemm.get_num_sms()
     try:
-        # Force 2 SMs so each SM traverses a mix of empty and non-empty splits.
-        deep_gemm.set_num_sms(2)
+        deep_gemm.set_num_sms(7)
         out = deep_gemm.fp8_fp4_mqa_logits(
             (q, qsf), (kv, kvsf), weights, ks, ke, max_seqlen_k=tokens, logits_dtype=torch.float32)
     finally:
         deep_gemm.set_num_sms(old_sms)
     qr_g, kr_g = qr.cuda(), kr.cuda()
-    for row in (0, 1, 11, 18, seq - 1):
+    for row in (12, 13, 18, 24, 30, seq - 1):
         s, e = starts[row].item(), ends[row].item()
         ref = (torch.einsum('hd,nd->hn', qr_g[row], kr_g[s:e]).relu()
                * weights[row, :, None]).sum(0).cpu()
@@ -199,6 +203,20 @@ def test_sm120_dense_mqa_long_span_ragged_splits(heads):
         max_seqlen_k=tokens, logits_dtype=torch.float32)
     short_ref = (torch.einsum('mhd,nd->mhn', qr_g, kr_g[:short_kv]).relu() * weights[..., None]).sum(1).cpu()
     check_logits(short_out[:, :short_kv].cpu(), short_ref, torch.float32)
+    # Also exercise head_dim in {32, 64} on the q_mult=3 path (kKSteps in {1, 2}).
+    for sub_dim in (32, 64):
+        sub_seq, sub_kv = 12, 16384
+        sq, sqsf, sqr = mqa_operand((sub_seq, heads, sub_dim), False, 5)
+        skv, _, skr = mqa_operand((sub_kv, sub_dim), False, 6)
+        skvsf = kvsf[:sub_kv]
+        skr *= skvsf.cpu()[:, None]
+        sw = weights[:sub_seq]
+        sks = torch.zeros(sub_seq, dtype=torch.int32, device='cuda')
+        ske = torch.full((sub_seq,), sub_kv, dtype=torch.int32, device='cuda')
+        sout = deep_gemm.fp8_fp4_mqa_logits(
+            (sq, sqsf), (skv, skvsf), sw, sks, ske, max_seqlen_k=sub_kv, logits_dtype=torch.float32)
+        sref = (torch.einsum('mhd,nd->mhn', sqr.cuda(), skr.cuda()).relu() * sw[..., None]).sum(1).cpu()
+        check_logits(sout.cpu(), sref, torch.float32)
     print(f' > SM120 dense MQA long-span ragged splits: {heads=}')
 
 

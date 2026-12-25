@@ -92,7 +92,7 @@ static void sm120_fp8_mqa_logits(const torch::Tensor& q,
                         seq_len >= block_q * 3 and span_k >= 16384) ? 3 : 1;
     const int eff_block_q = block_q * q_mult;
     const int num_q_stages = (q_mult > 1) ? 1 : 2;
-    const int num_kv_stages = (q_mult == 3) ? 2 : 3;
+    const int num_kv_stages = (q_mult > 1) ? 2 : 3;
 
     // Split the KV range to maximize persistent SM wave utilization. Disjoint
     // KV splits write disjoint output columns, so no reduction/atomic is needed.
