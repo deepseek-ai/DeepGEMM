@@ -87,7 +87,7 @@ static void sm120_fp8_mqa_logits(const torch::Tensor& q,
     // spills) when seq_len >= 3 * block_q and span_k >= 16384: keeps the
     // ~82.6 KiB (84.6 kB) SMEM footprint while avoiding short-KV occupancy
     // loss and padded tail-row waste. H=16 stays on q_mult=1 (block_q=8).
-    const int span_k = is_compressed_logits ? max_seqlen_k : seq_len_kv;
+    const int span_k = is_compressed_logits ? std::min(max_seqlen_k, seq_len_kv) : seq_len_kv;
     const int q_mult = (num_heads >= 32 and block_q * num_heads == 128 and
                         seq_len >= block_q * 3 and span_k >= 16384) ? 3 : 1;
     const int eff_block_q = block_q * q_mult;

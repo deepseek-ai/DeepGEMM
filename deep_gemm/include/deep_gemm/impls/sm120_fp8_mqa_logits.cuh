@@ -182,8 +182,12 @@ void sm120_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                 seq_k_start[i] = ks;
                 seq_k_end[i] = ke;
             }
-            start = min(start, min(ks, seq_len_kv));
-            end = max(end, min(ke, seq_len_kv));
+            const uint32_t ks_c = min(ks, seq_len_kv);
+            const uint32_t ke_c = min(ke, seq_len_kv);
+            if (ks_c < ke_c) {
+                start = min(start, ks_c);
+                end = max(end, ke_c);
+            }
         }
         start = start / 4 * 4;
         // Partition this q-block's KV blocks across the eff_kv_splits cooperating tasks.
@@ -242,42 +246,28 @@ void sm120_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
             }
             full_q_barriers[stage_idx]->arrive_and_expect_tx(SMEM_Q_SIZE_PER_STAGE + SMEM_WEIGHT_SIZE_PER_STAGE);
         };
+        const auto issue_tma_kv = [&](const uint32_t& kv_start, const uint32_t& num_kv_blocks) {
+            #pragma unroll
+            for (uint32_t kv_block_idx = 0; kv_block_idx < num_kv_blocks; ++ kv_block_idx) {
+                CUTE_TIE_DECL(get_kv_pipeline(kv_block_idx), kv_stage_idx, kv_phase);
+                empty_kv_barriers[kv_stage_idx]->wait(kv_phase ^ 1);
+
+                tma::copy<kHeadDim, BLOCK_KV, kHeadDim>(
+                    &tensor_map_kv, full_kv_barriers[kv_stage_idx],
+                    smem_kv[kv_stage_idx], 0, kv_start + kv_block_idx * BLOCK_KV);
+                tma::copy<BLOCK_KV, 1, 0>(
+                    &tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
+                    smem_kv_scales[kv_stage_idx], kv_start + kv_block_idx * BLOCK_KV, 0);
+                full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
+            }
+            num_total_kv_blocks += num_kv_blocks;
+        };
         if constexpr (kNumQStages == 1) {
             if (cute::elect_one_sync()) {
                 // Skip zero-work splits/blocks before issuing Q TMA so ragged or
                 // causal batches with split_cap >= 16 never load unused Q tiles.
                 uint32_t cur_kv_start = 0, cur_num_kv_blocks = 0;
-                while (task_idx < total_tasks) {
-                    CUTE_TIE_DECL(load_schedule(task_idx, 0), q_s, q_p, ks_start, n_kv);
-                    (void)q_s;
-                    (void)q_p;
-                    if (n_kv > 0) {
-                        cur_kv_start = ks_start;
-                        cur_num_kv_blocks = n_kv;
-                        break;
-                    }
-                    task_idx += kNumSMs;
-                }
-                if (task_idx < total_tasks)
-                    issue_tma_q(0, cute::get<0>(decode_task(task_idx)));
-
-                while (task_idx < total_tasks) {
-                    #pragma unroll
-                    for (uint32_t kv_block_idx = 0; kv_block_idx < cur_num_kv_blocks; ++ kv_block_idx) {
-                        CUTE_TIE_DECL(get_kv_pipeline(kv_block_idx), kv_stage_idx, kv_phase);
-                        empty_kv_barriers[kv_stage_idx]->wait(kv_phase ^ 1);
-
-                        tma::copy<kHeadDim, BLOCK_KV, kHeadDim>(
-                            &tensor_map_kv, full_kv_barriers[kv_stage_idx],
-                            smem_kv[kv_stage_idx], 0, cur_kv_start + kv_block_idx * BLOCK_KV);
-                        tma::copy<BLOCK_KV, 1, 0>(
-                            &tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
-                            smem_kv_scales[kv_stage_idx], cur_kv_start + kv_block_idx * BLOCK_KV, 0);
-                        full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
-                    }
-                    num_total_kv_blocks += cur_num_kv_blocks;
-
-                    task_idx += kNumSMs;
+                const auto advance_to_nonempty = [&]() {
                     cur_num_kv_blocks = 0;
                     while (task_idx < total_tasks) {
                         CUTE_TIE_DECL(load_schedule(task_idx, 0), q_s, q_p, ks_start, n_kv);
@@ -286,10 +276,20 @@ void sm120_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                         if (n_kv > 0) {
                             cur_kv_start = ks_start;
                             cur_num_kv_blocks = n_kv;
-                            break;
+                            return;
                         }
                         task_idx += kNumSMs;
                     }
+                };
+                advance_to_nonempty();
+                if (task_idx < total_tasks)
+                    issue_tma_q(0, cute::get<0>(decode_task(task_idx)));
+
+                while (task_idx < total_tasks) {
+                    issue_tma_kv(cur_kv_start, cur_num_kv_blocks);
+
+                    task_idx += kNumSMs;
+                    advance_to_nonempty();
                     if (task_idx < total_tasks) {
                         q_iter_idx += 1;
                         const uint32_t next_q_phase = q_iter_idx & 1;
@@ -311,20 +311,7 @@ void sm120_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
                     if (const auto& next_task_idx = cute::get<0>(get_next_task()); next_task_idx < total_tasks)
                         issue_tma_q(q_stage_idx, cute::get<0>(decode_task(next_task_idx)));
 
-                    #pragma unroll
-                    for (uint32_t kv_block_idx = 0; kv_block_idx < num_kv_blocks; ++ kv_block_idx) {
-                        CUTE_TIE_DECL(get_kv_pipeline(kv_block_idx), kv_stage_idx, kv_phase);
-                        empty_kv_barriers[kv_stage_idx]->wait(kv_phase ^ 1);
-
-                        tma::copy<kHeadDim, BLOCK_KV, kHeadDim>(
-                            &tensor_map_kv, full_kv_barriers[kv_stage_idx],
-                            smem_kv[kv_stage_idx], 0, kv_start + kv_block_idx * BLOCK_KV);
-                        tma::copy<BLOCK_KV, 1, 0>(
-                            &tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
-                            smem_kv_scales[kv_stage_idx], kv_start + kv_block_idx * BLOCK_KV, 0);
-                        full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
-                    }
-                    num_total_kv_blocks += num_kv_blocks;
+                    issue_tma_kv(kv_start, num_kv_blocks);
 
                     CUTE_TIE(get_next_task(), task_idx, q_iter_idx);
                 }
@@ -391,21 +378,17 @@ void sm120_fp8_mqa_logits(const uint32_t seq_len, const uint32_t seq_len_kv,
 
                         #pragma unroll
                         for (uint32_t k = 0; k < kKSteps; ++ k) {
+                            uint32_t b_frag[2];
+                            sm120::load_b_fragment_x2<kSwizzleMode>(
+                                b_frag, reinterpret_cast<char*>(smem_q[q_stage_idx]),
+                                b_ctx, lane_idx, k, MMA_K);
                             if constexpr (kQMult > 1) {
-                                uint32_t b_frag[2];
-                                sm120::load_b_fragment_x2<kSwizzleMode>(
-                                    b_frag, reinterpret_cast<char*>(smem_q[q_stage_idx]),
-                                    b_ctx, lane_idx, k, MMA_K);
                                 fp8_mma(d, a_frags[k], b_frag);
                             } else {
                                 uint32_t a_frag[4];
                                 sm120::load_a_fragment<kSwizzleMode>(
                                     a_frag, reinterpret_cast<char*>(smem_kv[kv_stage_idx]),
                                     a_ctx, lane_idx, k, MMA_K);
-                                uint32_t b_frag[2];
-                                sm120::load_b_fragment_x2<kSwizzleMode>(
-                                    b_frag, reinterpret_cast<char*>(smem_q[q_stage_idx]),
-                                    b_ctx, lane_idx, k, MMA_K);
                                 fp8_mma(d, a_frag, b_frag);
                             }
                         }

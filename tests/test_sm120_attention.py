@@ -118,9 +118,10 @@ def test_sm120_dense_mqa_packed_q_and_empty_block(heads, dtype):
     weights = weights_cpu.cuda()
     starts = torch.zeros(seq, dtype=torch.int32)
     ends = torch.full((seq,), tokens, dtype=torch.int32)
-    # Leave a full middle Q block empty with non-zero start > end.
-    starts[12:24] = 65
-    ends[12:24] = 63
+    # Leave a full middle Q block empty with ks > ke inside the same 4-aligned bucket
+    # (67 // 4 * 4 = 64 < 66) so alignment rounding cannot resurrect a non-empty span.
+    starts[12:24] = 67
+    ends[12:24] = 66
     # Add ragged spans in the remaining rows.
     starts[0], ends[0] = 0, tokens
     starts[1], ends[1] = 17, 17
@@ -189,6 +190,15 @@ def test_sm120_dense_mqa_long_span_ragged_splits(heads):
         ref = (torch.einsum('hd,nd->hn', qr_g[row], kr_g[s:e]).relu()
                * weights[row, :, None]).sum(0).cpu()
         check_logits(out[row, :e - s].cpu(), ref, torch.float32)
+    # Padded max_seqlen_k > seq_len_kv must clamp span_k to seq_len_kv without triggering q_mult=3 / split_cap=16.
+    short_kv = 256
+    short_ks = torch.zeros(seq, dtype=torch.int32, device='cuda')
+    short_ke = torch.full((seq,), short_kv, dtype=torch.int32, device='cuda')
+    short_out = deep_gemm.fp8_fp4_mqa_logits(
+        (q, qsf), (kv[:short_kv], kvsf[:short_kv]), weights, short_ks, short_ke,
+        max_seqlen_k=tokens, logits_dtype=torch.float32)
+    short_ref = (torch.einsum('mhd,nd->mhn', qr_g, kr_g[:short_kv]).relu() * weights[..., None]).sum(1).cpu()
+    check_logits(short_out[:, :short_kv].cpu(), short_ref, torch.float32)
     print(f' > SM120 dense MQA long-span ragged splits: {heads=}')
 
 
