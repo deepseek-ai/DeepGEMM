@@ -346,9 +346,9 @@ def test_sm120_paged_mqa_joined_decision(next_n):
     # The lists have the number of KV splits (128 rows) of every request.
     for splits, joined in (
             ([4511], False), ([4512], True),
-            ([3] * 1504, False), ([4] * 1160, True),
+            ([4] * 1128, False), ([5] * 930, True),
             ([192] * 32 + [1] * 32, False), ([192, 1] * 32, True),  # the same requests in another order
-            ([192] * 24 + [1] * 7 + [192], False),  # one short run is enough
+            ([192] * 24 + [1] * 6 + [192], False),  # one short run is enough
             ([0] * 40 + [192] * 24 + [0] * 40, True)):  # empty requests at both ends do not matter
         lens = torch.tensor(splits, dtype=torch.int32, device='cuda')[:, None] * 128
         contexts = (lens - torch.arange(next_n - 1, -1, -1, dtype=torch.int32, device='cuda')).clamp(min=0)

@@ -121,10 +121,10 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
 
         // Joining the atoms pays if every SM has enough segments. With fewer, it was up to 12% slower when the KV cache
         // was not in L2. It also needs an SM to get only a few requests, because the queries of the next request are
-        // loaded after the current one is done. So any q / 8 + 1 requests in a row must fill one SM.
+        // loaded after the current one is done. So any q / 10 + 1 requests in a row must fill one SM.
         bool is_joined = num_next_n_atoms == 2 and q >= 48;
         if (is_joined) {
-            const uint32_t num_reqs = q / 8 + 1;
+            const uint32_t num_reqs = q / 10 + 1;
             for (uint32_t i = lane_idx; i + num_reqs < batch_size; i += 32) {
                 const uint32_t begin = prefix_sum[i], end = prefix_sum[i + num_reqs];
                 // Empty requests at both ends of the batch do not matter
