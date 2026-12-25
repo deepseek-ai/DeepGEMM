@@ -380,7 +380,10 @@ sm100_bf16_mega_moe_inference_impl(
             /* After the NVLink barrier, there is a grid sync */ true
         );
 
-        // Ensure the epilogue barrier cannot run with the pull barrier
+        // Wait for every source rank's token count
+        scheduler.fetch_expert_recv_count();
+
+        // Ensure all dispatch warps have read the counts before cleanup
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Pull token data from the remote ranks into the local ring buffer
@@ -395,9 +398,6 @@ sm100_bf16_mega_moe_inference_impl(
         uint32_t expert_start_idx = 0, expert_end_idx = 0;
         uint32_t expert_pool_block_offset = 0;
         uint32_t expert_block_m = 0;
-
-        // Wait token data arrival
-        scheduler.fetch_expert_recv_count();
 
         // A batch pulls one whole token per lane, unless a token is wider than one pull: then a batch is one token
         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
