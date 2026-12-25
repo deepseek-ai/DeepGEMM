@@ -200,6 +200,8 @@ static torch::Tensor get_paged_mqa_logits_metadata(const torch::Tensor& context_
         }
         const int next_n_atom = (is_varlen or next_n >= 2) ? 2 : 1;
         const int num_next_n_atoms = ceil_div(next_n, next_n_atom);
+        // For non-varlen next_n in {3, 4}, SM120 may set bit 31 of schedule_metadata[:-1, 1]
+        // to join both atoms per KV split; the sentinel row at index num_sms stays unmarked.
         sm120_paged_mqa_logits_metadata(context_lens, schedule_metadata, batch_size, next_n, 64,
                                         num_sms, is_context_lens_2d, num_next_n_atoms, is_varlen, indices_ptr);
     } else if (arch_major == 10) {

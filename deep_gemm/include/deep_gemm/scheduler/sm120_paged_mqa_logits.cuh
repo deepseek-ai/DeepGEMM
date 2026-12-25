@@ -6,6 +6,11 @@
 
 namespace deep_gemm::sched {
 
+// With two atoms per request (next_n of 3 or 4), the metadata kernel can put the two atoms of a KV split next to each
+// other. An SM then loads the split once and scores all tokens of the request with it. The metadata kernel sets this
+// mark in the KV index of SM entries 0..kNumSMs-1 (leaving sentinel row kNumSMs unmarked), and the main kernel follows it.
+static constexpr uint32_t kSM120PagedMQAJoinedMark = 1u << 31;
+
 template <uint32_t kAlignedBatchSize, uint32_t SPLIT_KV, uint32_t kNumSMs, bool kIsVarlen = false>
 CUTLASS_GLOBAL __launch_bounds__(32, 1)
 void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t next_n, const bool is_context_lens_2d,
@@ -113,6 +118,47 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
         }
         const uint32_t q = total / kNumSMs, r = total % kNumSMs;
         const uint32_t pivot = kNumSMs - r;
+
+        // Joining the atoms pays if every SM has enough segments (q >= 48; fewer was up to 12% slower
+        // on cold KV) and does not reload queries too often (the next request's queries load only after
+        // the current one finishes). Require every SM to touch at most q / 10 + 1 non-empty requests.
+        bool is_joined = num_next_n_atoms == 2 and q >= 48;
+        if (is_joined) {
+            const uint32_t max_reqs = q / 10 + 1;
+            const auto find_req = [&](const uint32_t target, uint32_t lo, const bool inclusive) {
+                uint32_t hi = batch_size;
+                while (lo < hi) {
+                    const uint32_t mid = (lo + hi) / 2;
+                    const uint32_t val = prefix_sum[mid] * num_next_n_atoms;
+                    const bool pred = inclusive ? (val <= target) : (val < target);
+                    lo = pred ? mid + 1 : lo;
+                    hi = pred ? hi : mid;
+                }
+                return lo;
+            };
+            for (uint32_t sm_idx = lane_idx; sm_idx < kNumSMs and is_joined; sm_idx += 32) {
+                const uint32_t seg_start = sm_idx * q + (sm_idx > pivot ? sm_idx - pivot : 0);
+                const uint32_t seg_end = seg_start + q + (sm_idx >= pivot ? 1u : 0u);
+                const uint32_t first_req = find_req(seg_start, 0, true);
+                const uint32_t last_req = find_req(seg_end, first_req, false);
+                if (last_req - first_req >= max_reqs) {
+                    uint32_t non_empty = 0;
+                    uint32_t prev = first_req == 0 ? 0 : prefix_sum[first_req - 1];
+                    for (uint32_t i = first_req; i <= last_req; ++ i) {
+                        const uint32_t cur = prefix_sum[i];
+                        if (cur > prev) {
+                            prev = cur;
+                            if (++ non_empty > max_reqs) {
+                                is_joined = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            is_joined = __all_sync(0xffffffff, is_joined);
+        }
+
         for (uint32_t sm_idx = lane_idx; sm_idx < kNumSMs; sm_idx += 32) {
             uint32_t seg_starts = sm_idx * q + (sm_idx > pivot ? sm_idx - pivot : 0);
             uint32_t lo = 0, hi = batch_size;
@@ -128,8 +174,14 @@ void sm120_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t n
             const uint32_t q_idx = min(lo, batch_size - 1);
             const uint32_t offset_in_q = (q_idx == 0 ? seg_starts : seg_starts - prefix_sum[q_idx - 1] * num_next_n_atoms);
             const uint32_t num_segs_q = (q_idx == 0 ? prefix_sum[0] : prefix_sum[q_idx] - prefix_sum[q_idx - 1]);
-            const uint32_t atom_idx = num_segs_q > 0 ? offset_in_q / num_segs_q : 0;
-            const uint32_t kv_split_idx = num_segs_q > 0 ? offset_in_q % num_segs_q : 0;
+            uint32_t atom_idx, kv_split_idx;
+            if (is_joined) {
+                atom_idx = offset_in_q % 2;
+                kv_split_idx = (offset_in_q / 2) | kSM120PagedMQAJoinedMark;
+            } else {
+                atom_idx = num_segs_q > 0 ? offset_in_q / num_segs_q : 0;
+                kv_split_idx = num_segs_q > 0 ? offset_in_q % num_segs_q : 0;
+            }
             const uint32_t q_atom_idx = q_idx * num_next_n_atoms + atom_idx;
             __syncwarp();
 
@@ -164,6 +216,10 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
     uint32_t current_num_kv;
     uint32_t current_advance;
     uint32_t last_advance;
+
+    // Whether the two atoms of a KV split follow each other, see `kSM120PagedMQAJoinedMark`
+    static constexpr bool kCanJoin = not kIsVarlen and kNumNextNAtoms == 2;
+    bool is_joined;
 
     CUTLASS_DEVICE static uint32_t atom_to_token_idx(const uint32_t& q_atom_idx) {
         if constexpr (kIsVarlen) {
@@ -219,8 +275,17 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
 
         const auto current_pack = reinterpret_cast<const uint2*>(schedule_meta)[sm_idx];
         const auto end_pack = reinterpret_cast<const uint2*>(schedule_meta)[sm_idx + 1];
-        current_q_atom_idx = current_pack.x, current_kv_idx = current_pack.y * kNumBlocksPerSplit;
-        end_q_atom_idx = end_pack.x, end_kv_idx = end_pack.y * kNumBlocksPerSplit;
+        if constexpr (kCanJoin) {
+            is_joined = (current_pack.y & kSM120PagedMQAJoinedMark) != 0;
+            current_q_atom_idx = current_pack.x;
+            current_kv_idx = (current_pack.y & ~kSM120PagedMQAJoinedMark) * kNumBlocksPerSplit;
+            end_q_atom_idx = end_pack.x;
+            end_kv_idx = (end_pack.y & ~kSM120PagedMQAJoinedMark) * kNumBlocksPerSplit;
+        } else {
+            is_joined = false;
+            current_q_atom_idx = current_pack.x, current_kv_idx = current_pack.y * kNumBlocksPerSplit;
+            end_q_atom_idx = end_pack.x, end_kv_idx = end_pack.y * kNumBlocksPerSplit;
+        }
 
         // Empty metadata ranges may carry the one-past-the-end sentinel (notably
         // all-zero varlen context lengths). Do not dereference context_lens or
@@ -228,7 +293,7 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
         current_advance = 1;
         current_num_kv = 0;
         last_advance = 1;
-        if (exist_q_atom_idx(current_q_atom_idx))
+        if (is_joined ? (not at_joined_end()) : exist_q_atom_idx(current_q_atom_idx))
             refresh_num_kv_and_advance(current_q_atom_idx);
     }
 
@@ -276,6 +341,52 @@ struct SM120PagedMQALogitsScheduler : SM120IndicesStorage<kIsVarlen> {
 
     CUTLASS_DEVICE bool exist_q_atom_idx(const uint32_t& q_atom_idx) const {
         return q_atom_idx < end_q_atom_idx or (q_atom_idx == end_q_atom_idx and 0 < end_kv_idx);
+    }
+
+    CUTLASS_DEVICE bool at_joined_end() const {
+        // Joined order is lexicographic on (request_idx, kv_idx, atom_idx)
+        const uint32_t cur_req = current_q_atom_idx / 2, end_req = end_q_atom_idx / 2;
+        if (cur_req != end_req)
+            return cur_req > end_req;
+        if (current_kv_idx != end_kv_idx)
+            return current_kv_idx > end_kv_idx;
+        return (current_q_atom_idx & 1u) >= (end_q_atom_idx & 1u);
+    }
+
+    CUTLASS_DEVICE bool fetch_next_joined_task(uint32_t& q_atom_idx, uint32_t& kv_idx, uint32_t& num_kv,
+                                               uint32_t& atom_start, uint32_t& atom_end) {
+        while (current_num_kv == 0 and not at_joined_end()) {
+            current_kv_idx = 0;
+            current_q_atom_idx += 2u - (current_q_atom_idx & 1u);
+            if (not at_joined_end())
+                refresh_num_kv_and_advance(current_q_atom_idx);
+        }
+
+        if (at_joined_end())
+            return false;
+
+        atom_start = current_q_atom_idx & 1u;
+        q_atom_idx = current_q_atom_idx - atom_start;
+        kv_idx = current_kv_idx;
+        num_kv = current_num_kv;
+
+        if (atom_start == 0 and q_atom_idx + 1 == end_q_atom_idx and current_kv_idx == end_kv_idx) {
+            // The range ends between the two atoms of this KV split
+            atom_end = 1;
+            current_q_atom_idx = end_q_atom_idx;
+            return true;
+        }
+
+        atom_end = 2;
+        current_q_atom_idx = q_atom_idx;
+        current_kv_idx += kNumBlocksPerSplit;
+        if (current_kv_idx >= current_num_kv) {
+            current_kv_idx = 0;
+            current_q_atom_idx += 2;
+            if (not at_joined_end())
+                refresh_num_kv_and_advance(current_q_atom_idx);
+        }
+        return true;
     }
 };
 
