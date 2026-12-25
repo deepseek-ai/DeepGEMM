@@ -67,6 +67,7 @@ void sm90_paged_mqa_logits_metadata(const uint32_t batch_size, const uint32_t ne
         prefix_sum[k * 32 + lane_idx] = x;
         sum = __shfl_sync(0xffffffff, x, 31);
     }
+    __syncwarp();
 
     // SM work distribution
     if constexpr (kIsVarlen) {
