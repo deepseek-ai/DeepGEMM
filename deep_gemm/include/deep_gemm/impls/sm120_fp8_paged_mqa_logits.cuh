@@ -168,33 +168,48 @@ void sm120_fp8_paged_mqa_logits(const uint32_t batch_size,
     uint32_t q_iter_idx = 0, kv_iter_idx = 0;
 
     using Scheduler = decltype(scheduler);
-    const auto issue_tma_q = [&](const uint32_t& stage_idx, const uint32_t& q_idx) {
-        if (kv_group_idx == 0 and cute::elect_one_sync()) {
-            const auto q_token_idx = Scheduler::atom_to_token_idx(q_idx);
-            tma::copy<kHeadDim, kNextNAtom * kNumHeads, kHeadDim>(
-                &tensor_map_q, full_q_barriers[stage_idx], smem_q[stage_idx],
-                0, q_token_idx * kNumHeads);
-            tma::copy<kNextNAtom * kNumHeads, 1, 0>(
-                &tensor_map_weights, full_q_barriers[stage_idx], smem_weights[stage_idx],
-                0, q_token_idx);
-            full_q_barriers[stage_idx]->arrive_and_expect_tx(SMEM_Q_SIZE_PER_STAGE + SMEM_WEIGHT_SIZE_PER_STAGE);
-        }
-    };
 
-    const bool is_joined = Scheduler::kCanJoin and scheduler.is_joined;
-    if (not is_joined and warp_idx >= kNumMathThreads / 32) {
-        // TMA warps
+    // Parameterized by compile-time kJoined so the unjoined and joined paths share one body
+    // while keeping separate compiled loops (zero runtime branches inside the hot loop).
+    const auto run_tma = [&](auto kJoinedTag) {
+        constexpr bool kJoined = decltype(kJoinedTag)::value;
         cutlass::arch::warpgroup_reg_dealloc<kNumTMARegisters>();
         if (kv_group_idx >= kNumGroups)
             return;
 
+        const auto issue_tma_q = [&](const uint32_t& stage_idx, const uint32_t& q_idx) {
+            if (kv_group_idx == 0 and cute::elect_one_sync()) {
+                const auto q_token_idx = Scheduler::atom_to_token_idx(q_idx);
+                tma::copy<kHeadDim, kNextNAtom * kNumHeads, kHeadDim>(
+                    &tensor_map_q, full_q_barriers[stage_idx], smem_q[stage_idx],
+                    0, q_token_idx * kNumHeads);
+                tma::copy<kNextNAtom * kNumHeads, 1, 0>(
+                    &tensor_map_weights, full_q_barriers[stage_idx], smem_weights[stage_idx],
+                    0, q_token_idx);
+                full_q_barriers[stage_idx]->arrive_and_expect_tx(SMEM_Q_SIZE_PER_STAGE + SMEM_WEIGHT_SIZE_PER_STAGE);
+            }
+        };
+
         uint32_t q_idx = batch_size * kNumNextNAtoms, kv_idx, num_kv;
         uint32_t next_q_idx, next_kv_idx, next_num_kv;
-        bool fetched_next_task;
+        uint32_t atom_start, atom_end;
+        const auto fetch = [&]() {
+            if constexpr (kJoined)
+                return scheduler.fetch_next_joined_task(next_q_idx, next_kv_idx, next_num_kv, atom_start, atom_end);
+            else
+                return scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv);
+        };
 
-        if ((fetched_next_task = scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv)))
-            issue_tma_q(0, next_q_idx), q_iter_idx = 1;
+        bool fetched_next_task = fetch();
+        if (fetched_next_task) {
+            issue_tma_q(0, next_q_idx);
+            if constexpr (kJoined)
+                issue_tma_q(1, next_q_idx + 1);
+            else
+                q_iter_idx = 1;
+        }
 
+        uint32_t q_phase = 0;
         int kv_block_idx_ptr = 32;
         uint32_t kv_block_idx_storage;
 
@@ -230,68 +245,99 @@ void sm120_fp8_paged_mqa_logits(const uint32_t batch_size,
                 full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
             }
 
-            fetched_next_task = scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv);
+            fetched_next_task = fetch();
             // Use the scheduler's actual next task: zero-context atoms can be
             // skipped, so q_idx + last_advance may point at the wrong Q tile.
             if (fetched_next_task and q_idx != next_q_idx) {
-                CUTE_TIE_DECL(get_q_pipeline(q_iter_idx ++), q_stage_idx, q_phase);
-                empty_q_barriers[q_stage_idx]->wait(q_phase ^ 1);
-                issue_tma_q(q_stage_idx, next_q_idx);
+                if constexpr (kJoined) {
+                    if (kv_group_idx == 0) {
+                        empty_q_barriers[0]->wait(q_phase);
+                        issue_tma_q(0, next_q_idx);
+                        empty_q_barriers[1]->wait(q_phase);
+                        issue_tma_q(1, next_q_idx + 1);
+                        q_phase ^= 1;
+                    }
+                } else {
+                    CUTE_TIE_DECL(get_q_pipeline(q_iter_idx ++), q_stage_idx, next_q_phase);
+                    empty_q_barriers[q_stage_idx]->wait(next_q_phase ^ 1);
+                    issue_tma_q(q_stage_idx, next_q_idx);
+                }
             }
         }
-    } else if (not is_joined) {
-        // Math warps
+    };
+
+    const auto run_math = [&](auto kJoinedTag) {
+        constexpr bool kJoined = decltype(kJoinedTag)::value;
         cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
 
         const uint32_t warp_in_group = warp_idx % kWarpsPerGroup;
         const uint32_t g = lane_idx / 4;
         const uint32_t t = lane_idx % 4;
-
-        // Pre-compute A row for this warp's M-tile position within the group
         const uint32_t a_row = (lane_idx & 7) + ((lane_idx >> 3) & 1) * 8;
+        sm120::SwizzleContext<kSwizzleMode> a_ctx;
+        a_ctx.init(a_row + warp_in_group * MMA_M, kSMEMKBytes);
 
         uint32_t q_idx = batch_size * kNumNextNAtoms, kv_idx;
         uint32_t next_q_idx, next_kv_idx, next_num_kv;
-        uint32_t q_stage_idx, q_phase;
-        bool is_paired_atom = false;
+        uint32_t atom_start, atom_end;
+        uint32_t q_stage_idx = 0, q_phase = 0;
+        bool is_paired_atom = false, has_q = false;
 
-        while (scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv)) {
+        const auto fetch = [&]() {
+            if constexpr (kJoined)
+                return scheduler.fetch_next_joined_task(next_q_idx, next_kv_idx, next_num_kv, atom_start, atom_end);
+            else
+                return scheduler.fetch_next_task(next_q_idx, next_kv_idx, next_num_kv);
+        };
+
+        while (fetch()) {
             // Q changes
             if (q_idx != next_q_idx) {
-                if (q_iter_idx > 0) {
-                    // Order shared-memory reads before the producer reuses this stage.
-                    cutlass::arch::fence_view_async_shared();
-                    empty_q_barriers[(q_iter_idx - 1) % kNumQStages]->arrive();
-                }
-
-                CUTE_TIE(get_q_pipeline(q_iter_idx ++), q_stage_idx, q_phase);
-                full_q_barriers[q_stage_idx]->wait(q_phase);
-
-                if constexpr (kIsVarlen) {
-                    is_paired_atom = (scheduler.get_last_advance() == 2);
+                if constexpr (kJoined) {
+                    if (has_q) {
+                        cutlass::arch::fence_view_async_shared();
+                        empty_q_barriers[0]->arrive();
+                        empty_q_barriers[1]->arrive();
+                    }
+                    full_q_barriers[0]->wait(q_phase);
+                    full_q_barriers[1]->wait(q_phase);
+                    q_phase ^= 1;
+                    has_q = true;
+                } else {
+                    if (q_iter_idx > 0) {
+                        // Order shared-memory reads before the producer reuses this stage.
+                        cutlass::arch::fence_view_async_shared();
+                        empty_q_barriers[(q_iter_idx - 1) % kNumQStages]->arrive();
+                    }
+                    CUTE_TIE(get_q_pipeline(q_iter_idx ++), q_stage_idx, q_phase);
+                    full_q_barriers[q_stage_idx]->wait(q_phase);
+                    if constexpr (kIsVarlen)
+                        is_paired_atom = (scheduler.get_last_advance() == 2);
                 }
             }
 
             q_idx = next_q_idx;
             kv_idx = next_kv_idx;
 
-            auto kv_offset = scheduler.atom_to_token_idx(q_idx) * static_cast<uint64_t>(logits_stride) +
-                             ((kv_idx + kv_group_idx) * BLOCK_KV + warp_in_group * MMA_M);
-
             // Wait KV TMA
             CUTE_TIE_DECL(get_kv_pipeline(kv_iter_idx ++), kv_stage_idx, kv_phase);
             full_kv_barriers[kv_stage_idx]->wait(kv_phase);
 
-            // Load KV scales
+            // Load KV scales (and hoist KV fragments once across both atoms when joined)
             const float scale_kv_0 = ptx::ld_shared(smem_kv_scales[kv_stage_idx] + warp_in_group * MMA_M + g);
             const float scale_kv_1 = ptx::ld_shared(smem_kv_scales[kv_stage_idx] + warp_in_group * MMA_M + g + 8);
+            uint32_t hoisted_a[kJoined ? kKSteps : 1][4];
+            if constexpr (kJoined) {
+                #pragma unroll
+                for (uint32_t k = 0; k < kKSteps; ++ k) {
+                    sm120::load_a_fragment<kSwizzleMode>(
+                        hoisted_a[k], reinterpret_cast<char*>(smem_kv[kv_stage_idx]),
+                        a_ctx, lane_idx, k, MMA_K);
+                }
+            }
 
-            // Init A (KV) SwizzleContext
-            sm120::SwizzleContext<kSwizzleMode> a_ctx;
-            a_ctx.init(a_row + warp_in_group * MMA_M, kSMEMKBytes);
-
-            // Process each Q token in the atom
-            const auto compute_and_store = [&](auto kNumQTokens) {
+            // Process one atom (at most two tokens) at a time
+            const auto compute_stage = [&](const uint32_t q_stage, auto kNumQTokens, const uint64_t kv_offset) {
                 #pragma unroll
                 for (uint32_t qi = 0; qi < decltype(kNumQTokens)::value; ++ qi) {
                     float partial_0 = 0.0f, partial_1 = 0.0f;
@@ -306,23 +352,25 @@ void sm120_fp8_paged_mqa_logits(const uint32_t batch_size,
 
                         #pragma unroll
                         for (uint32_t k = 0; k < kKSteps; ++ k) {
-                            uint32_t a_frag[4];
-                            sm120::load_a_fragment<kSwizzleMode>(
-                                a_frag, reinterpret_cast<char*>(smem_kv[kv_stage_idx]),
-                                a_ctx, lane_idx, k, MMA_K);
-
                             uint32_t b_frag[2];
                             sm120::load_b_fragment_x2<kSwizzleMode>(
-                                b_frag, reinterpret_cast<char*>(smem_q[q_stage_idx]),
+                                b_frag, reinterpret_cast<char*>(smem_q[q_stage]),
                                 b_ctx, lane_idx, k, MMA_K);
-
-                            fp8_mma(d, a_frag, b_frag);
+                            if constexpr (kJoined) {
+                                fp8_mma(d, hoisted_a[k], b_frag);
+                            } else {
+                                uint32_t a_frag[4];
+                                sm120::load_a_fragment<kSwizzleMode>(
+                                    a_frag, reinterpret_cast<char*>(smem_kv[kv_stage_idx]),
+                                    a_ctx, lane_idx, k, MMA_K);
+                                fp8_mma(d, a_frag, b_frag);
+                            }
                         }
 
                         // Weighted ReLU accumulation
                         const uint32_t h0 = nt * MMA_N + t * 2;
-                        const float w0 = ptx::ld_shared(smem_weights[q_stage_idx] + qi * kNumHeads + h0);
-                        const float w1 = ptx::ld_shared(smem_weights[q_stage_idx] + qi * kNumHeads + h0 + 1);
+                        const float w0 = ptx::ld_shared(smem_weights[q_stage] + qi * kNumHeads + h0);
+                        const float w1 = ptx::ld_shared(smem_weights[q_stage] + qi * kNumHeads + h0 + 1);
                         partial_0 += fmaxf(d[0], 0.0f) * w0 + fmaxf(d[1], 0.0f) * w1;
                         partial_1 += fmaxf(d[2], 0.0f) * w0 + fmaxf(d[3], 0.0f) * w1;
                     }
@@ -337,206 +385,54 @@ void sm120_fp8_paged_mqa_logits(const uint32_t batch_size,
                         v_1 += __shfl_xor_sync(0xffffffffu, v_1, offset);
                     }
 
-                    logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + g] = static_cast<logits_dtype_t>(v_0);
-                    logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + g + 8] = static_cast<logits_dtype_t>(v_1);
+                    if (not kJoined or t == 0) {
+                        logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + g] = static_cast<logits_dtype_t>(v_0);
+                        logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + g + 8] = static_cast<logits_dtype_t>(v_1);
+                    }
                 }
             };
 
-            if constexpr (kIsVarlen) {
+            const uint64_t kv_offset = Scheduler::atom_to_token_idx(q_idx) * static_cast<uint64_t>(logits_stride) +
+                                       ((kv_idx + kv_group_idx) * BLOCK_KV + warp_in_group * MMA_M);
+            if constexpr (kJoined) {
+                DG_STATIC_ASSERT(not kJoined or kNextN == 3 or kNextN == 4, "Joined atoms require next_n of 3 or 4");
+                static constexpr uint32_t kSecondAtomTokens = kNextN > 2 ? (kNextN - 2) : 1;
+                if (atom_start == 0)
+                    compute_stage(0u, cute::Int<2>{}, kv_offset);
+                if (atom_end == 2)
+                    compute_stage(1u, cute::Int<kSecondAtomTokens>{}, kv_offset + 2 * static_cast<uint64_t>(logits_stride));
+            } else if constexpr (kIsVarlen) {
                 if (is_paired_atom)
-                    compute_and_store(cute::Int<kNextNAtom>{});
+                    compute_stage(q_stage_idx, cute::Int<kNextNAtom>{}, kv_offset);
                 else
-                    compute_and_store(cute::Int<1>{});
+                    compute_stage(q_stage_idx, cute::Int<1>{}, kv_offset);
             } else if constexpr (kPadOddN) {
                 if (q_idx % kNumNextNAtoms == kNumNextNAtoms - 1)
-                    compute_and_store(cute::Int<1>{});
+                    compute_stage(q_stage_idx, cute::Int<1>{}, kv_offset);
                 else
-                    compute_and_store(cute::Int<kNextNAtom>{});
+                    compute_stage(q_stage_idx, cute::Int<kNextNAtom>{}, kv_offset);
             } else {
-                compute_and_store(cute::Int<kNextNAtom>{});
+                compute_stage(q_stage_idx, cute::Int<kNextNAtom>{}, kv_offset);
             }
 
             // Order shared-memory reads before the producer reuses this stage.
             cutlass::arch::fence_view_async_shared();
             empty_kv_barriers[kv_stage_idx]->arrive();
         }
+    };
+
+    const bool is_joined = Scheduler::kCanJoin and scheduler.is_joined;
+    if (not is_joined and warp_idx >= kNumMathThreads / 32) {
+        run_tma(cute::false_type{});
+    } else if (not is_joined) {
+        run_math(cute::false_type{});
     } else if constexpr (Scheduler::kCanJoin) {
-        // Joined atoms: read every KV split once and score both atoms of the request with it.
-        // Q stage 0 holds the first atom, Q stage 1 the second one.
+        // Joined atoms: Q stage 0 holds the first atom, Q stage 1 the second one.
         DG_STATIC_ASSERT(kNumQStages >= 2, "The joined path needs two Q stages");
-        if (warp_idx >= kNumMathThreads / 32) {
-            // TMA warps
-            cutlass::arch::warpgroup_reg_dealloc<kNumTMARegisters>();
-            if (kv_group_idx >= kNumGroups)
-                return;
-
-            uint32_t q_idx = batch_size * kNumNextNAtoms, kv_idx, num_kv;
-            uint32_t next_q_idx, next_kv_idx, next_num_kv;
-            uint32_t atom_start, atom_end;
-            bool fetched_next_task = scheduler.fetch_next_joined_task(
-                next_q_idx, next_kv_idx, next_num_kv, atom_start, atom_end);
-            if (fetched_next_task) {
-                issue_tma_q(0, next_q_idx);
-                issue_tma_q(1, next_q_idx + 1);
-            }
-
-            uint32_t q_phase = 0;
-            int kv_block_idx_ptr = 32;
-            uint32_t kv_block_idx_storage;
-
-            while (fetched_next_task) {
-                if (q_idx != next_q_idx)
-                    kv_block_idx_ptr = 32;
-
-                q_idx = next_q_idx;
-                kv_idx = next_kv_idx;
-                num_kv = next_num_kv;
-
-                if (kv_block_idx_ptr == 32) {
-                    kv_block_idx_ptr = 0;
-                    const auto tile_idx = kv_idx + kv_group_idx + lane_idx * kNumGroups;
-                    kv_block_idx_storage = (tile_idx < num_kv ?
-                        block_table[scheduler.atom_to_block_table_row(q_idx) * static_cast<uint64_t>(block_table_stride) +
-                                    tile_idx * BLOCK_KV / PAGE_KV] : 0);
-                }
-                const auto kv_block_idx = __shfl_sync(0xffffffff, kv_block_idx_storage, kv_block_idx_ptr ++);
-                const auto page_offset = (kv_idx + kv_group_idx) * BLOCK_KV % PAGE_KV;
-
-                CUTE_TIE_DECL(get_kv_pipeline(kv_iter_idx ++), kv_stage_idx, kv_phase);
-                empty_kv_barriers[kv_stage_idx]->wait(kv_phase ^ 1);
-
-                if (cute::elect_one_sync()) {
-                    tma::copy<kHeadDim, BLOCK_KV, 0, __nv_fp8_e4m3, true>(
-                        &tensor_map_kv, full_kv_barriers[kv_stage_idx],
-                        smem_kv[kv_stage_idx], 0, page_offset, 1, kv_block_idx);
-                    tma::copy<BLOCK_KV, 1, 0>(
-                        &tensor_map_kv_scales, full_kv_barriers[kv_stage_idx],
-                        smem_kv_scales[kv_stage_idx], page_offset, kv_block_idx);
-                    full_kv_barriers[kv_stage_idx]->arrive_and_expect_tx(SMEM_KV_SIZE_PER_STAGE + SMEM_KV_SCALE_SIZE_PER_STAGE);
-                }
-
-                fetched_next_task = scheduler.fetch_next_joined_task(
-                    next_q_idx, next_kv_idx, next_num_kv, atom_start, atom_end);
-                if (fetched_next_task and q_idx != next_q_idx) {
-                    if (kv_group_idx == 0) {
-                        empty_q_barriers[0]->wait(q_phase);
-                        issue_tma_q(0, next_q_idx);
-                        empty_q_barriers[1]->wait(q_phase);
-                        issue_tma_q(1, next_q_idx + 1);
-                        q_phase ^= 1;
-                    }
-                }
-            }
-        } else {
-            // Math warps
-            cutlass::arch::warpgroup_reg_alloc<kNumMathRegisters>();
-
-            const uint32_t warp_in_group = warp_idx % kWarpsPerGroup;
-            const uint32_t g = lane_idx / 4;
-            const uint32_t t = lane_idx % 4;
-            const uint32_t a_row = (lane_idx & 7) + ((lane_idx >> 3) & 1) * 8;
-            sm120::SwizzleContext<kSwizzleMode> a_ctx;
-            a_ctx.init(a_row + warp_in_group * MMA_M, kSMEMKBytes);
-
-            uint32_t q_idx = batch_size * kNumNextNAtoms;
-            uint32_t next_q_idx, next_kv_idx, next_num_kv;
-            uint32_t atom_start, atom_end;
-            uint32_t q_phase = 0;
-            bool has_q = false;
-
-            while (scheduler.fetch_next_joined_task(next_q_idx, next_kv_idx, next_num_kv, atom_start, atom_end)) {
-                if (q_idx != next_q_idx) {
-                    if (has_q) {
-                        cutlass::arch::fence_view_async_shared();
-                        empty_q_barriers[0]->arrive();
-                        empty_q_barriers[1]->arrive();
-                    }
-                    full_q_barriers[0]->wait(q_phase);
-                    full_q_barriers[1]->wait(q_phase);
-                    q_phase ^= 1;
-                    has_q = true;
-                    q_idx = next_q_idx;
-                }
-
-                // Wait KV TMA
-                CUTE_TIE_DECL(get_kv_pipeline(kv_iter_idx ++), kv_stage_idx, kv_phase);
-                full_kv_barriers[kv_stage_idx]->wait(kv_phase);
-
-                // Load the KV scales and the KV fragments once for both atoms
-                const float scale_kv_0 = ptx::ld_shared(smem_kv_scales[kv_stage_idx] + warp_in_group * MMA_M + g);
-                const float scale_kv_1 = ptx::ld_shared(smem_kv_scales[kv_stage_idx] + warp_in_group * MMA_M + g + 8);
-                uint32_t a_frag[kKSteps][4];
-                #pragma unroll
-                for (uint32_t k = 0; k < kKSteps; ++ k) {
-                    sm120::load_a_fragment<kSwizzleMode>(
-                        a_frag[k], reinterpret_cast<char*>(smem_kv[kv_stage_idx]),
-                        a_ctx, lane_idx, k, MMA_K);
-                }
-
-                // Score one atom at a time (at most two tokens), so this path needs no more registers than the one above
-                const auto compute_joined_stage = [&](const uint32_t q_stage, auto kNumQTokens, const uint64_t kv_offset) {
-                    constexpr uint32_t kTokens = decltype(kNumQTokens)::value;
-                    #pragma unroll
-                    for (uint32_t qi = 0; qi < kTokens; ++ qi) {
-                        float partial_0 = 0.0f, partial_1 = 0.0f;
-
-                        #pragma unroll
-                        for (uint32_t nt = 0; nt < kNTilesPerQ; ++ nt) {
-                            const uint32_t n_tile = qi * kNTilesPerQ + nt;
-                            float d[4] = {0, 0, 0, 0};
-
-                            sm120::SwizzleContext<kSwizzleMode> b_ctx;
-                            b_ctx.init((lane_idx & 7) + n_tile * MMA_N, kSMEMKBytes);
-
-                            #pragma unroll
-                            for (uint32_t k = 0; k < kKSteps; ++ k) {
-                                uint32_t b_frag[2];
-                                sm120::load_b_fragment_x2<kSwizzleMode>(
-                                    b_frag, reinterpret_cast<char*>(smem_q[q_stage]),
-                                    b_ctx, lane_idx, k, MMA_K);
-
-                                fp8_mma(d, a_frag[k], b_frag);
-                            }
-
-                            const uint32_t h0 = nt * MMA_N + t * 2;
-                            const float w0 = ptx::ld_shared(smem_weights[q_stage] + qi * kNumHeads + h0);
-                            const float w1 = ptx::ld_shared(smem_weights[q_stage] + qi * kNumHeads + h0 + 1);
-                            partial_0 += fmaxf(d[0], 0.0f) * w0 + fmaxf(d[1], 0.0f) * w1;
-                            partial_1 += fmaxf(d[2], 0.0f) * w0 + fmaxf(d[3], 0.0f) * w1;
-                        }
-
-                        float v_0 = partial_0 * scale_kv_0;
-                        float v_1 = partial_1 * scale_kv_1;
-
-                        #pragma unroll
-                        for (uint32_t j = 0; j < 2; ++ j) {
-                            const auto offset = static_cast<int>(1u << j);
-                            v_0 += __shfl_xor_sync(0xffffffffu, v_0, offset);
-                            v_1 += __shfl_xor_sync(0xffffffffu, v_1, offset);
-                        }
-
-                        if (t == 0) {
-                            logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + g] = static_cast<logits_dtype_t>(v_0);
-                            logits[kv_offset + qi * static_cast<uint64_t>(logits_stride) + g + 8] = static_cast<logits_dtype_t>(v_1);
-                        }
-                    }
-                };
-
-                static constexpr uint32_t kSecondAtomTokens = kNextN - 2;
-                const uint64_t req_kv_offset = (q_idx / 2) * static_cast<uint64_t>(kNextN) * static_cast<uint64_t>(logits_stride) +
-                                               ((next_kv_idx + kv_group_idx) * BLOCK_KV + warp_in_group * MMA_M);
-                if (atom_start == 0) {
-                    compute_joined_stage(0u, cute::Int<2>{}, req_kv_offset);
-                }
-                if (atom_end == 2) {
-                    compute_joined_stage(1u, cute::Int<kSecondAtomTokens>{},
-                                         req_kv_offset + 2 * static_cast<uint64_t>(logits_stride));
-                }
-
-                cutlass::arch::fence_view_async_shared();
-                empty_kv_barriers[kv_stage_idx]->arrive();
-            }
-        }
+        if (warp_idx >= kNumMathThreads / 32)
+            run_tma(cute::true_type{});
+        else
+            run_math(cute::true_type{});
     }
 #else
     if (blockIdx.x == 0 and threadIdx.x == 0)
