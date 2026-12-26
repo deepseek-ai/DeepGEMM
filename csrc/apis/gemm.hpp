@@ -120,10 +120,13 @@ static void fp8_fp4_gemm_nt(const std::pair<torch::Tensor, torch::Tensor>& a,
     if (arch_major == 9 and sfa.scalar_type() == torch::kFloat) {
         DG_HOST_ASSERT(not alpha.has_value() and "FP8 GEMM alpha requires SM100");
         DG_HOST_ASSERT(epilogue_class == nullptr and "Custom epilogues require SM100");
+        const int gran_m = recipe.has_value() ? std::get<0>(recipe.value()) : std::get<0>(recipe_a.value());
         const int gran_n = recipe.has_value() ? std::get<1>(recipe.value()) : std::get<0>(recipe_b.value());
+        DG_HOST_ASSERT(gran_m == 1 and "SM90 FP8 GEMM requires gran_m == 1");
         if (gran_n == 1) {
             sm90_fp8_gemm_1d1d(a.first, sfa, b.first, sfb, c, d, m, n, k, major_a, major_b, compiled_dims);
         } else {
+            DG_HOST_ASSERT(gran_n == 128 and "SM90 FP8 GEMM 1D2D requires gran_n == 128");
             const auto major_sfb = get_major_type_ab(sfb);
             sm90_fp8_gemm_1d2d(a.first, sfa, b.first, sfb, c, d, m, n, k, major_a, major_b, major_sfb, compiled_dims);
         }
@@ -237,6 +240,9 @@ static void m_grouped_fp8_fp4_gemm_nt_contiguous(const std::pair<torch::Tensor, 
 
     // Dispatch implementation
     if (arch_major == 9 and sfa.scalar_type() == torch::kFloat) {
+        const int gran_m = recipe.has_value() ? std::get<0>(recipe.value()) : std::get<0>(recipe_a.value());
+        const int gran_n = recipe.has_value() ? std::get<1>(recipe.value()) : std::get<0>(recipe_b.value());
+        DG_HOST_ASSERT(gran_m == 1 and gran_n == 128 and "SM90 M-grouped FP8 GEMM requires gran_m == 1 and gran_n == 128");
         const auto major_sfb = get_major_type_ab(sfb);
         DG_HOST_ASSERT(epilogue_class == nullptr and "Custom epilogues require SM100");
         sm90_m_grouped_fp8_gemm_contiguous_1d2d(a.first, sfa, b.first, sfb, d, grouped_layout,
@@ -307,6 +313,9 @@ static void m_grouped_fp8_fp4_gemm_nt_masked(const std::pair<torch::Tensor, torc
 
     // Dispatch implementation
     if (arch_major == 9 and sfa.scalar_type() == torch::kFloat) {
+        const int gran_m = recipe.has_value() ? std::get<0>(recipe.value()) : std::get<0>(recipe_a.value());
+        const int gran_n = recipe.has_value() ? std::get<1>(recipe.value()) : std::get<0>(recipe_b.value());
+        DG_HOST_ASSERT(gran_m == 1 and gran_n == 128 and "SM90 M-grouped FP8 GEMM requires gran_m == 1 and gran_n == 128");
         const auto major_sfb = get_major_type_ab(sfb);
         DG_HOST_ASSERT(epilogue_class == nullptr and "Custom epilogues require SM100");
         sm90_m_grouped_fp8_gemm_masked_1d2d(a.first, sfa, b.first, sfb, d, masked_m,
