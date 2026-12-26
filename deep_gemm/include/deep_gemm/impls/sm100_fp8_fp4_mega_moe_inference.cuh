@@ -733,7 +733,9 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                 // Clean expert token count, and add cumulative results
                 DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Not enough dispatch warps");
                 if (warp_idx == 0) {
-                    *workspace.get_expert_recv_count_sum_ptr(i) = 0;
+                    if (cute::elect_one_sync())
+                        *workspace.get_expert_recv_count_sum_ptr(i) = 0;
+                    __syncwarp();
                 } else if (warp_idx == 1) {
                     if (cute::elect_one_sync() and cumulative_local_expert_recv_stats != nullptr)
                         ptx::red_add(cumulative_local_expert_recv_stats + i, static_cast<int>(num_recv_tokens));
@@ -761,7 +763,9 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                 for (uint32_t source_idx = lane_idx; source_idx < num_source_tokens; source_idx += 32)
                     *workspace.get_src_token_topk_idx_ptr(pair_idx / kNumRanks, pair_idx % kNumRanks, source_idx) = 0;
                 __syncwarp();
-                *count_ptr = 0;
+                if (cute::elect_one_sync())
+                    *count_ptr = 0;
+                __syncwarp();
             }
         }
 
