@@ -237,7 +237,7 @@ static void sm100_mqa_logits(const MQALogitsConfig& config,
                                                 static_cast<int>(kv.stride(0)),
                                                 config.swizzle_mode(), 0, false, not config.is_fp4);
     const auto tensor_map_sf_kv = make_tma_2d_desc(sf_kv,
-                                                   get_tma_aligned_size(num_kv_tokens, static_cast<int>(sf_kv.element_size())), 1,
+                                                   num_kv_tokens, 1,
                                                    kv_tma_tokens, 1, 0, 0);
     const auto tensor_map_sf_q = make_tma_2d_desc(sf_q, config.num_heads, num_q_tokens,
                                                   config.num_heads, config.block_q,

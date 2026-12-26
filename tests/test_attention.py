@@ -225,6 +225,31 @@ def test_mqa_logits():
               f'(scheduled {t_scheduled * 1e6:4.0f} us, build {t_build * 1e6:4.1f} us), '
               f'{(count_bytes(q_in, kv_in, kernel_weights, ks, ke) + ref_cost * dtype.itemsize) / t / 1e9:4.0f} GB/s, '
               f'{relu_per_sm_cycle:4.1f} relu/cyc/SM')
+
+    # Non-multiple-of-4 `seq_len_kv` must not read past `kv_sf` via TMA (`#524`).
+    for fmt, dtype in mqa_logits_formats():
+        seq_len, num_heads, head_dim = 64, 32, 128
+        q = torch.randn(seq_len, num_heads, head_dim, device='cuda', dtype=torch.bfloat16)
+        q_in, _ = quantize_mqa_q(q, fmt)
+        kernel_weights = to_mqa_weights(torch.randn(seq_len, num_heads, device='cuda', dtype=dtype))
+        ks = torch.zeros(seq_len, dtype=torch.int, device='cuda')
+        for seq_len_kv in (1025, 1026, 1027):
+            kv = torch.randn(seq_len_kv, head_dim, device='cuda', dtype=torch.bfloat16)
+            kv_fp, kv_sf_clean = per_custom_dims_cast_to_fp8(kv, (0, ), False) if fmt == 'fp8' else quantize_mqa_q(kv, fmt)[0]
+            if fmt == 'fp8':
+                kv_sf_canary_buf = torch.full((seq_len_kv + 16, ), float('nan'), device='cuda', dtype=kv_sf_clean.dtype)
+            else:
+                kv_sf_canary_buf = torch.full((seq_len_kv + 16, ), -1, device='cuda', dtype=kv_sf_clean.dtype)
+            kv_sf_canary_buf[:seq_len_kv].copy_(kv_sf_clean)
+            kv_sf_canary = kv_sf_canary_buf[:seq_len_kv]
+
+            for extra_ke in (0, 8):
+                max_seqlen_k = seq_len_kv + extra_ke
+                ke = torch.full((seq_len, ), max_seqlen_k, dtype=torch.int, device='cuda')
+                out_clean = deep_gemm.fp8_fp4_mqa_logits(q_in, (kv_fp, kv_sf_clean), kernel_weights, ks, ke, max_seqlen_k)
+                out_canary = deep_gemm.fp8_fp4_mqa_logits(q_in, (kv_fp, kv_sf_canary), kernel_weights, ks, ke, max_seqlen_k)
+                assert not torch.isnan(out_canary).any().item(), f'NaN leaked past kv_sf for seq_len_kv={seq_len_kv}'
+                assert_bitwise_equal(out_canary, out_clean, f'kv_sf tail isolation ({seq_len_kv=}, {extra_ke=})')
     print()
 
 
