@@ -31,7 +31,7 @@ static void sm90_fp8_mqa_logits(const torch::Tensor& q,
     const auto tensor_map_kv = make_tma_2d_desc(kv, head_dim, seq_len_kv,
                                                 head_dim, block_kv, head_dim, head_dim);
     const auto tensor_map_kv_scales = make_tma_2d_desc(kv_scales,
-                                                       get_tma_aligned_size(seq_len_kv, static_cast<int>(kv_scales.element_size())),
+                                                       seq_len_kv,
                                                        1, block_kv, 1, 0, 0);
     const auto tensor_map_weights = make_tma_2d_desc(weights, num_heads, seq_len,
                                                      num_heads, block_q,
