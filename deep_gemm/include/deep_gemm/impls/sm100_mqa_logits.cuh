@@ -275,14 +275,15 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
         }
     };
 
-    if (warp_idx == kSpecWarpStart) {
+    // All warps of a warpgroup must execute the same `setmaxnreg`
+    if (warp_idx >= kSpecWarpStart)
         cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
+
+    if (warp_idx == kSpecWarpStart) {
         produce_kv(cute::true_type{});
     } else if (warp_idx == kSpecWarpStart + 1) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
         produce_kv(cute::false_type{});
     } else if (warp_idx == kSpecWarpStart + 2) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
         DG_TRAP_ONLY_DEVICE_ASSERT(ptx::ld_shared(&smem.tmem_ptr_in_smem) == 0);
 
         auto utccp_required_smem_warp_transpose = [&](const uint32_t* smem_ptr) {
@@ -363,8 +364,6 @@ CUTLASS_DEVICE void sm100_mqa_logits_core_impl(const uint32_t logits_stride,
             }
         }
     } else if (warp_idx == kSpecWarpStart + 3) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumSpecializedRegisters>();
-
         // Load the allocated TMEM base to keep derived addresses in uniform registers
         const uint32_t tmem_base = ptx::ld_shared(&smem.tmem_ptr_in_smem);
         DG_TRAP_ONLY_DEVICE_ASSERT(tmem_base == 0);

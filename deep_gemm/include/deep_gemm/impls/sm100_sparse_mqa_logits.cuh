@@ -260,8 +260,11 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
 
     constexpr uint32_t kUMMAWarpIdx = kQAndMetadataWarpIdx + 2;
     constexpr uint32_t kFirstKVCopyWarpIdx = kNumThreads / 32 - kNumMathWarpGroups;
-    if (warp_idx == kQAndMetadataWarpIdx) {
+    // All warps of a warpgroup must execute the same `setmaxnreg`
+    if (warpgroup_idx == kNumMathWarpGroups)
         cutlass::arch::warpgroup_reg_dealloc<kNumControlRegisters>();
+
+    if (warp_idx == kQAndMetadataWarpIdx) {
         RingPipeline<kNumQStages> q_pipeline;
         RingPipeline<kNumKVStages> kv_pipeline;
 
@@ -321,7 +324,6 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
             smem.full_q_barriers[q_stage_idx].arrive();
         }
     } else if (warp_idx == kSFTransposeWarpIdx) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumControlRegisters>();
         const auto transpose_sf = [&](uint32_t* smem_ptr, const uint32_t num_sf) {
             for (uint32_t sf_base = 0; sf_base < num_sf; sf_base += kNumUTCCPAlignedElems) {
                 uint32_t values[4];
@@ -368,7 +370,6 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
             }
         }
     } else if (warp_idx == kUMMAWarpIdx) {
-        cutlass::arch::warpgroup_reg_dealloc<kNumControlRegisters>();
         if (cute::elect_one_sync()) {
             using mma_op_t = cute::conditional_t<kIsFP4, ptx::SM100_MMA_MXF4_SS, ptx::SM100_MMA_MXF8F6F4_SS>;
             const auto instr_desc = cute::UMMA::make_instr_desc_block_scaled<qk_dtype_t, qk_dtype_t, float,
@@ -414,9 +415,7 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
             }
         }
     } else if (warp_idx >= kFirstKVCopyWarpIdx) {
-        if (warpgroup_idx == kNumMathWarpGroups)
-            cutlass::arch::warpgroup_reg_dealloc<kNumControlRegisters>();
-        else
+        if (warpgroup_idx != kNumMathWarpGroups)
             cutlass::arch::warpgroup_reg_dealloc<kNumKVCopyRegisters>();
         constexpr uint32_t kNumKVBlocksPerWarp = UMMA_M / SPARSE_BLOCK_KV;
         constexpr uint32_t kNumChunksPerKVBlock = SPARSE_BLOCK_KV * (kHeadDim / kPackFactor) / 16;
@@ -639,8 +638,6 @@ CUTLASS_DEVICE void sm100_sparse_mqa_logits_core_impl(const uint32_t logits_stri
         cutlass::arch::NamedBarrier(kNumMathThreads, 0).sync();
         if (warp_idx == 0)
             cute::TMEM::Allocator1Sm().free(0, kNumTmemCols);
-    } else {
-        cutlass::arch::warpgroup_reg_dealloc<kNumControlRegisters>();
     }
 }
 
