@@ -1478,6 +1478,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
 
         // Barrier with dispatch warps, so that they can do clean workspace
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        cutlass::arch::fence_view_async_shared();
 
         // Cache RMSNorm weights once as FP32 in shared memory for all epilogue warps
         if constexpr (kWithRMSNorm) {

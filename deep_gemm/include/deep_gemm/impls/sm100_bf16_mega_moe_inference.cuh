@@ -1301,6 +1301,7 @@ sm100_bf16_mega_moe_inference_impl(
 
         // Barrier with dispatch warps, so that they can do clean workspace
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        cutlass::arch::fence_view_async_shared();
 
         // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
         for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
