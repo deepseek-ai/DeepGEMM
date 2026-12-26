@@ -350,6 +350,10 @@ sm100_fp8_fp4_mega_moe_inference_impl(
     constexpr uint32_t kDispatchGridSyncIndex = 0;
     constexpr uint32_t kEpilogueGridSyncIndex = 1;
 
+    // All warps of a warpgroup must execute the same `setmaxnreg`
+    if (kNumDispatchWarps <= warp_idx and warp_idx < kNumDispatchWarps + kNumMMANonEpilogueWarps)
+        cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
+
     // Different warp roles
     if (warp_idx < kNumDispatchWarps) {
         // Adjust registers
@@ -774,9 +778,6 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             /* At the end of kernel does not need to sync */ false
         );
     } else if (warp_idx == kNumDispatchWarps) {
-        // Adjust registers
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
-
         // GEMM TMA load warp for tokens with SFA
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
@@ -847,9 +848,6 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             }
         }
     } else if (warp_idx == kNumDispatchWarps + 1) {
-        // Adjust registers
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
-
         // GEMM TMA load warp for weights with SF
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
@@ -910,9 +908,6 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             }
         }
     } else if (warp_idx == kNumDispatchWarps + 2) {
-        // Adjust registers
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
-
         // GEMM MMA issue warp (only the leader CTA will run)
         if (is_leader_cta) {
             // Make instruction descriptor with block scaling
@@ -1030,9 +1025,6 @@ sm100_fp8_fp4_mega_moe_inference_impl(
             }
         }
     } else if (warp_idx == kNumDispatchWarps + 3) {
-        // Adjust registers
-        cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
-
         // Do mainloop by the leader CTA
         if (is_leader_cta)
             scheduler.mainloop(num_tokens, sm_locality_domains);
