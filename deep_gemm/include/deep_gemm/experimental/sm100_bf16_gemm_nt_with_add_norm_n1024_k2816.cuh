@@ -1286,7 +1286,7 @@ CUTLASS_DEVICE void sm100_bf16_gemm_add_norm_device(
         }
     }
 
-    comm::cluster_sync_with_relaxed_arrive();
+    cute::cluster_sync();
     if ((threadIdx.x / 32) == 1)
         Allocator().free(0, kNumTmemCols);
 #else
@@ -1765,7 +1765,7 @@ CUTLASS_DEVICE void sm100_bf16_gemm_add_norm_whole_row_device(
         }
     }
 
-    comm::cluster_sync_with_relaxed_arrive();
+    cute::cluster_sync();
     if (warp_idx == 2)
         Allocator().free(0, kNumTmemCols);
 #else

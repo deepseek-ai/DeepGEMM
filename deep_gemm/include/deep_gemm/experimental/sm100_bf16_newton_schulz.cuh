@@ -392,7 +392,7 @@ sm100_bf16_newton_schulz_impl(
     } else if (warp_idx == kTmemWarpIdx) {
         Allocator().allocate(kNumTmemColumns, &shared_storage.tmem_ptr);
     }
-    comm::cluster_sync_with_relaxed_arrive();
+    cute::cluster_sync();
 
     auto commit_barrier = [](const auto barrier) {
         constexpr uint32_t kNumCTAs = 2;
@@ -704,7 +704,7 @@ sm100_bf16_newton_schulz_impl(
         }
     }
     // Both CTAs must finish reading the accumulators before releasing their shared TMEM allocation.
-    comm::cluster_sync_with_relaxed_arrive();
+    cute::cluster_sync();
     if (cutlass::canonical_warp_idx_sync() == kTmaWarpIdx)
         Allocator().free(0, kNumTmemColumns);
 #endif

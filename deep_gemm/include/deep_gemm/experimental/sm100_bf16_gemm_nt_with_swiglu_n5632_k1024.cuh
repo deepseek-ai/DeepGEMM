@@ -210,7 +210,7 @@ sm100_bf16_gemm_nt_with_swiglu_n5632_k1024_impl(uint32_t shape_m,
         }
     }
     if constexpr (kNumMulticast > 1)
-        comm::cluster_sync_with_relaxed_arrive();
+        cute::cluster_sync();
     else
         __syncthreads();
     if (warp_idx == 2) {
@@ -871,7 +871,7 @@ sm100_bf16_gemm_nt_with_swiglu_n5632_k1024_impl(uint32_t shape_m,
         }
     }
     if constexpr (kNumMulticast > 1)
-        comm::cluster_sync_with_relaxed_arrive();
+        cute::cluster_sync();
     else
         __syncthreads();
     if (warp_idx == 0)

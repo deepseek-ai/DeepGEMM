@@ -114,7 +114,7 @@ v41f_wv_o_proj_kernel(uint32_t shape_m, uint64_t* ready, cutlass::float_e4m3_t* 
     } else if (warp_idx == 2) {
         Allocator().allocate(512, &smem.tmem_ptr);
     }
-    comm::cluster_sync_with_relaxed_arrive();
+    cute::cluster_sync();
     DG_TRAP_ONLY_DEVICE_ASSERT(smem.tmem_ptr == 0);
     cudaGridDependencySynchronize();
 
@@ -337,7 +337,7 @@ v41f_wv_o_proj_kernel(uint32_t shape_m, uint64_t* ready, cutlass::float_e4m3_t* 
             }
         });
     }
-    comm::cluster_sync_with_relaxed_arrive();
+    cute::cluster_sync();
     if (warp_idx == 2)
         Allocator().free(0, 512);
 #else

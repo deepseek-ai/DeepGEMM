@@ -338,7 +338,7 @@ CUTLASS_DEVICE void gemm(
     }
     if constexpr (kIsQKVProjection)
         reset_ready.wait(0);
-    comm::cluster_sync_with_relaxed_arrive();
+    cute::cluster_sync();
 }
 
 // Five Q warps and one KV warp cooperate per row.
@@ -548,7 +548,7 @@ v41f_qkv_lora_kernel(const __grid_constant__ cute::TmaDescriptor tensor_map_x,
     } else if (warp_idx == 2) {
         Allocator().allocate(512, &smem.tmem_ptr);
     }
-    comm::cluster_sync_with_relaxed_arrive();
+    cute::cluster_sync();
     DG_TRAP_ONLY_DEVICE_ASSERT(smem.tmem_ptr == 0);
     cudaGridDependencySynchronize();
 
