@@ -1557,6 +1557,7 @@ sm100_fp8_fp4_mega_moe_inference_impl(
                         ptx::accumulate(reduced[j * kNumElemsPerUint4 + l], bf16_values[l]);
                 }
                 cutlass::arch::fence_view_async_shared();
+                __syncwarp();
                 combine_phase ^= load_stage_idx;
                 load_stage_idx ^= 1;
             }
