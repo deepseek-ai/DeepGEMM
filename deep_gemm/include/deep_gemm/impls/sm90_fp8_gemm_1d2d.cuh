@@ -34,6 +34,145 @@ CUTLASS_DEVICE void dispatch_num_former_iters(uint32_t num_former_iters, const f
         dispatch_num_former_iters<kNumFormerIters + kGap, kGap, kEnd>(num_former_iters, func);
 }
 
+template <uint32_t TAIL_M, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
+          uint32_t kNumMathThreads, uint32_t kSwizzleDMode, bool kMustUseUniformedScaleB,
+          uint32_t kBaseNumAccum,
+          typename BarrierT, typename SmemSfaT, typename EmptyArriveT, typename AdvancePipeT>
+CUTLASS_DEVICE void sm90_fp8_etap_tail_inline(
+    const uint32_t n_block_idx,
+    const uint32_t shape_n,
+    const uint32_t num_total_k_blocks,
+    const uint32_t shape_k_scales,
+    const uint32_t num_former_iters,
+    const uint32_t math_wg_idx,
+    const uint32_t warp_idx,
+    const uint32_t lane_idx,
+    __nv_fp8_e4m3* smem_a_0,
+    cute::GmmaDescriptor b_desc,
+    const uint32_t b_desc_lo,
+    const SmemSfaT& smem_sfa,
+    const float* smem_sfb,
+    __nv_bfloat16* smem_d,
+    BarrierT& full_barriers,
+    uint32_t& stage_idx,
+    uint32_t& phase,
+    EmptyArriveT& empty_barrier_arrive,
+    AdvancePipeT& advance_pipeline,
+    float* accum,
+    float* final_accum) {
+    using WGMMA_TAIL = typename mma::sm90::FP8MMASelector<TAIL_M>::type;
+    static constexpr uint32_t SMEM_A_SIZE_PER_STAGE = BLOCK_M * BLOCK_K * sizeof(__nv_fp8_e4m3);
+    static constexpr uint32_t SMEM_B_SIZE_PER_STAGE = BLOCK_N * BLOCK_K * sizeof(__nv_fp8_e4m3);
+    static constexpr uint32_t kNumNChunks = BLOCK_N / 64;
+    static constexpr uint32_t kMaxChunksPerWG = (kNumNChunks + 1) / 2;
+    static constexpr uint32_t kNumIters = TAIL_M / 8;
+    static constexpr uint32_t kNumElemBytes = sizeof(nv_bfloat16);
+    static constexpr uint32_t TMA_D_BLOCK_N = kSwizzleDMode / kNumElemBytes;
+
+    DG_STATIC_ASSERT(BLOCK_M == 128 and BLOCK_K % 64 == 0, "ETAP tail requires BLOCK_M == 128 and BLOCK_K % 64 == 0");
+    DG_STATIC_ASSERT(BLOCK_N % 64 == 0 and kNumMathThreads == 256, "Invalid block or thread configuration");
+    DG_STATIC_ASSERT(kSwizzleDMode == 128 and TMA_D_BLOCK_N == 64, "ETAP tail requires 128B D swizzle");
+    DG_STATIC_ASSERT(WGMMA_TAIL::kNumAccum == kNumIters * 4, "Invalid WGMMA_TAIL accumulator count");
+    DG_STATIC_ASSERT(kMaxChunksPerWG * WGMMA_TAIL::kNumAccum <= kBaseNumAccum, "ETAP tail exceeds base accumulators");
+
+    // NOTES: compute B @ A^T so the short token tail maps to the narrower WGMMA N axis
+    // while both math warp-groups split the 64-column chunks of B in parallel.
+    auto a_desc_tail = mma::sm90::make_smem_desc(smem_a_0, 1);
+    const uint32_t a_desc_tail_lo = __shfl_sync(0xffffffff, a_desc_tail.reg32_[0], 0);
+    const uint32_t local_warp_idx = warp_idx & 3u;
+    const uint32_t former_n = kMustUseUniformedScaleB ? BLOCK_N : (num_former_iters * 8);
+    const uint32_t m_lane_offset = (lane_idx & 3u) * 2u;
+
+    #pragma unroll 1
+    for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
+        const uint32_t a_desc_tail_base_lo = a_desc_tail_lo + stage_idx * (SMEM_A_SIZE_PER_STAGE / 16);
+        const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * (SMEM_B_SIZE_PER_STAGE / 16);
+
+        float scale_b_0 = ptx::ld_shared(smem_sfb + k_block_idx), scale_b_1 = 0.0f;
+        if constexpr (not kMustUseUniformedScaleB)
+            scale_b_1 = ptx::ld_shared(smem_sfb + k_block_idx + shape_k_scales);
+
+        full_barriers[stage_idx]->wait(phase);
+
+        // Read A scales before releasing the stage barrier
+        float2 sa[kNumIters];
+        #pragma unroll
+        for (uint32_t i = 0; i < kNumIters; ++ i)
+            sa[i] = ptx::ld_shared(reinterpret_cast<const float2*>(smem_sfa[stage_idx] + i * 8 + m_lane_offset));
+
+        // Reuse `accum[0..WGMMA_TAIL::kNumAccum-1]` sequentially across N-chunks to avoid register spills
+        #pragma unroll
+        for (uint32_t c = 0; c < kMaxChunksPerWG; ++ c) {
+            const uint32_t cid = math_wg_idx + c * 2;
+            const bool active = (cid < kNumNChunks) and (n_block_idx * BLOCK_N + cid * 64 < shape_n);
+            if (active) {
+                #pragma unroll
+                for (uint32_t i = 0; i < WGMMA_TAIL::kNumAccum; ++ i)
+                    ptx::warpgroup_fence_operand(accum[i]);
+                ptx::warpgroup_arrive();
+                const uint32_t b_chunk_off = cid * 64 * BLOCK_K;
+                #pragma unroll
+                for (uint32_t k = 0; k < BLOCK_K / WGMMA_TAIL::K; ++ k) {
+                    b_desc.reg32_[0] = b_desc_base_lo + (b_chunk_off + k * WGMMA_TAIL::K) / 16;
+                    a_desc_tail.reg32_[0] = a_desc_tail_base_lo + (k * WGMMA_TAIL::K) / 16;
+                    WGMMA_TAIL::wgmma(b_desc, a_desc_tail, accum, k);
+                }
+                ptx::warpgroup_commit_batch();
+                #pragma unroll
+                for (uint32_t i = 0; i < WGMMA_TAIL::kNumAccum; ++ i)
+                    ptx::warpgroup_fence_operand(accum[i]);
+                ptx::warpgroup_wait<0>();
+            }
+            if (c == kMaxChunksPerWG - 1)
+                empty_barrier_arrive();
+            if (active) {
+                float* fin_c = final_accum + c * WGMMA_TAIL::kNumAccum;
+                const float sb = (cid * 64 < former_n) ? scale_b_0 : scale_b_1;
+                #pragma unroll
+                for (uint32_t i = 0; i < kNumIters; ++ i) {
+                    const float s0 = sa[i].x * sb;
+                    const float s1 = sa[i].y * sb;
+                    fin_c[i * 4 + 0] += s0 * accum[i * 4 + 0];
+                    fin_c[i * 4 + 1] += s1 * accum[i * 4 + 1];
+                    fin_c[i * 4 + 2] += s0 * accum[i * 4 + 2];
+                    fin_c[i * 4 + 3] += s1 * accum[i * 4 + 3];
+                }
+            }
+        }
+    }
+
+    // Wait for the previous TMA store to release shared memory
+    if (threadIdx.x < BLOCK_N / TMA_D_BLOCK_N)
+        cute::tma_store_wait<0>();
+    cutlass::arch::NamedBarrier::sync(kNumMathThreads, 1);
+
+    // Transpose-store the B @ A^T accumulator directly into the existing 128B-swizzled D layout
+    const uint32_t m_in_8 = lane_idx & 7u;
+    const uint32_t bg = local_warp_idx * 2u + ((lane_idx >> 3u) & 1u);
+    const uint32_t swizzled_bg = bg ^ m_in_8;
+
+    #pragma unroll
+    for (uint32_t c = 0; c < kMaxChunksPerWG; ++ c) {
+        const uint32_t cid = math_wg_idx + c * 2;
+        if ((cid < kNumNChunks) and (n_block_idx * BLOCK_N + cid * 64 < shape_n)) {
+            const float* fin_c = final_accum + c * WGMMA_TAIL::kNumAccum;
+            uint8_t* atom_base = reinterpret_cast<uint8_t*>(smem_d) + cid * BLOCK_M * kSwizzleDMode;
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumIters; ++ i) {
+                uint8_t* smem_ptr = atom_base + (i * 8u + m_in_8) * kSwizzleDMode + swizzled_bg * 16u;
+                ptx::SM90_U32x2_STSM_T<nv_bfloat162>::copy(
+                    __float22bfloat162_rn({fin_c[i * 4 + 0], fin_c[i * 4 + 1]}),
+                    __float22bfloat162_rn({fin_c[i * 4 + 2], fin_c[i * 4 + 3]}),
+                    smem_ptr
+                );
+            }
+        }
+    }
+
+    cute::tma_store_fence();
+    cutlass::arch::NamedBarrier::sync(kNumMathThreads, 1);
+}
+
 template <cute::UMMA::Major kMajorSFB,
           uint32_t SHAPE_M, uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t kNumGroups,
@@ -268,8 +407,76 @@ sm90_fp8_gemm_1d2d_impl(float* sfb, int* grouped_layout,
                 }
             };
 
-            // Skip useless computations
-            if (scheduler.is_computation_valid(m_block_idx, math_wg_idx * WGMMA::M)) {
+            // Per-tile ETAP short-tail fast path (swap A/B for tiles with <= 64 valid rows).
+            // Relies on the contiguous per-group padding layout already assumed by `is_computation_valid`.
+            constexpr bool kEnableEtapTail =
+                (kGemmType == GemmType::MGroupedContiguous or kGemmType == GemmType::MGroupedContiguousWithPsumLayout) and
+                (BLOCK_M == 128) and (BLOCK_N % 64 == 0) and (kNumMathThreads == 256) and
+                (kSwizzleAMode == BLOCK_K) and (kSwizzleBMode == BLOCK_K) and (kSwizzleDMode == 128);
+            bool etap_second_half_valid = false;
+            if constexpr (kEnableEtapTail) {
+                uint32_t etap_bucket = 0;
+                const uint32_t base = m_block_idx * BLOCK_M;
+                if constexpr (kGemmType == GemmType::MGroupedContiguous) {
+                    etap_second_half_valid = (base + 64 < shape_m) and (__ldg(grouped_layout + base + 64) >= 0);
+                    if (not etap_second_half_valid and base < shape_m and __ldg(grouped_layout + base) >= 0) {
+                        if (base + 8 >= shape_m or __ldg(grouped_layout + base + 8) < 0)
+                            etap_bucket = 8;
+                        else if (base + 16 >= shape_m or __ldg(grouped_layout + base + 16) < 0)
+                            etap_bucket = 16;
+                        else if (base + 32 >= shape_m or __ldg(grouped_layout + base + 32) < 0)
+                            etap_bucket = 32;
+                        else
+                            etap_bucket = 64;
+                    }
+                } else if constexpr (kGemmType == GemmType::MGroupedContiguousWithPsumLayout) {
+                    etap_second_half_valid = (base + 64 < scheduler.current_psum_m);
+                    if (not etap_second_half_valid and scheduler.current_psum_m > base) {
+                        const uint32_t valid_m = scheduler.current_psum_m - base;
+                        if (valid_m <= 8)
+                            etap_bucket = 8;
+                        else if (valid_m <= 16)
+                            etap_bucket = 16;
+                        else if (valid_m <= 32)
+                            etap_bucket = 32;
+                        else
+                            etap_bucket = 64;
+                    }
+                }
+                if (etap_bucket != 0) {
+                    auto run_etap_tail = [&](auto tail_m_tag) {
+                        sm90_fp8_etap_tail_inline<decltype(tail_m_tag)::value, BLOCK_M, BLOCK_N, BLOCK_K,
+                            kNumMathThreads, kSwizzleDMode, kMustUseUniformedScaleB, WGMMA::kNumAccum>(
+                            n_block_idx, shape_n, num_total_k_blocks, shape_k_scales, num_former_iters,
+                            math_wg_idx, warp_idx, lane_idx, smem_a[0], b_desc, b_desc_lo,
+                            smem_sfa, smem_sfb, smem_d, full_barriers, stage_idx, phase,
+                            empty_barrier_arrive, advance_pipeline, accum, final_accum);
+                    };
+                    if (etap_bucket == 8)
+                        run_etap_tail(cute::Int<8>{});
+                    else if (etap_bucket == 16)
+                        run_etap_tail(cute::Int<16>{});
+                    else if (etap_bucket == 32)
+                        run_etap_tail(cute::Int<32>{});
+                    else
+                        run_etap_tail(cute::Int<64>{});
+
+                    constexpr uint32_t kEtapTmaDBlockN = kSwizzleDMode / sizeof(nv_bfloat16);
+                    if (threadIdx.x < BLOCK_N / kEtapTmaDBlockN) {
+                        auto in_block_n_offset = threadIdx.x * kEtapTmaDBlockN;
+                        auto smem_ptr = smem_d + in_block_n_offset * BLOCK_M;
+                        auto n_idx = n_block_idx * BLOCK_N + in_block_n_offset;
+                        auto m_idx = scheduler.get_global_idx<false>(shape_m, BLOCK_M, m_block_idx);
+                        cute::SM90_TMA_STORE_2D::copy(&tensor_map_d, smem_ptr, n_idx, m_idx);
+                        cute::tma_store_arrive();
+                    }
+                    __syncwarp();
+                    continue;
+                }
+            }
+
+            // Skip useless computations (reuse `etap_second_half_valid` on the full-tile path)
+            if ((kEnableEtapTail and etap_second_half_valid) or scheduler.is_computation_valid(m_block_idx, math_wg_idx * WGMMA::M)) {
                 // The compiler must know the dynamic variable `num_former_iters`'s real value
                 constexpr bool kShouldOptimize = BLOCK_K / math::constexpr_gcd(BLOCK_K, BLOCK_N) <= 4 and not kMustUseUniformedScaleB;
                 constexpr uint32_t kGap = math::constexpr_gcd(BLOCK_K, BLOCK_N) / 8;

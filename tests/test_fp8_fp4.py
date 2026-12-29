@@ -17,7 +17,7 @@ from utils import (
 )
 
 from generators import (
-    KernelType, QuantConfig, get_ue8m0_usage,
+    KernelType, QuantConfig, get_kernel_types, get_psum_layout_usage, get_ue8m0_usage,
     enumerate_normal, enumerate_m_grouped_contiguous, enumerate_m_grouped_masked, enumerate_k_grouped_contiguous,
     enumerate_k_grouped_contiguous_test_variants,
     generate_normal, generate_m_grouped_contiguous, generate_m_grouped_masked, generate_k_grouped_contiguous,
@@ -206,6 +206,73 @@ def test_m_grouped_gemm_contiguous() -> None:
               f'{2 * m * n * k / t / 1e12:4.0f} TFLOPS | '
               f'{count_bytes(a, b, d) / 1e9 / t:4.0f} GB/s')
     print()
+
+
+def test_m_grouped_gemm_contiguous_short_tails() -> None:
+    print('Testing m-grouped contiguous GEMM short-tail boundaries:')
+    from deep_gemm.utils.math import per_block_cast_to_fp8, per_token_cast_to_fp8
+
+    alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
+    deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
+    kernel_type = get_kernel_types(torch.float8_e4m3fn)[0]
+    quant_config = QuantConfig()
+    use_ue8m0 = get_ue8m0_usage(kernel_type)
+    disable_ue8m0_cast = not use_ue8m0
+    recipe, recipe_a, recipe_b = quant_config.get_recipes()
+
+    # Cover empty groups, exact 8/16/32/64 bucket boundaries, multi-tile short tails, and full tiles
+    actual_ms = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 160, 161, 192, 256]
+    aligned_ms = [align(c, alignment) for c in actual_ms]
+    m = sum(aligned_ms)
+    num_groups = len(actual_ms)
+
+    row_ids = torch.full((m,), -1, device='cuda', dtype=torch.int32)
+    psum = torch.empty((num_groups,), device='cuda', dtype=torch.int32)
+    valid_mask = torch.zeros(m, device='cuda', dtype=torch.bool)
+    ranges, start = [], 0
+    for i, (actual_m, aligned_m) in enumerate(zip(actual_ms, aligned_ms)):
+        end = start + actual_m
+        ranges.append((start, end))
+        psum[i] = end
+        row_ids[start:end] = i
+        valid_mask[start:end] = True
+        start += aligned_m
+
+    # Include N values both aligned and unaligned to 64/192 to exercise partial N-chunks
+    for n, k in ((136, 256), (192, 512), (256, 768), (1536, 2048), (2048, 768)):
+        x = torch.randn((m, k), device='cuda', dtype=torch.bfloat16)
+        x[~valid_mask] = 0
+        w = torch.randn((num_groups, n, k), device='cuda', dtype=torch.bfloat16)
+        ref_d = torch.zeros((m, n), device='cuda', dtype=torch.bfloat16)
+        for i, (s, e) in enumerate(ranges):
+            if s < e:
+                ref_d[s:e] = x[s:e] @ w[i].t()
+
+        a = per_token_cast_to_fp8(x, use_ue8m0=use_ue8m0)
+        wq, ws = zip(*(per_block_cast_to_fp8(v, use_ue8m0=use_ue8m0) for v in w))
+        b = (torch.stack(wq), torch.stack(ws))
+
+        outputs = {}
+        for use_psum_layout in get_psum_layout_usage():
+            d = torch.empty((m, n), device='cuda', dtype=torch.bfloat16)
+            layout = psum if use_psum_layout else row_ids
+            deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                a, b, d, layout, recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b,
+                disable_ue8m0_cast=disable_ue8m0_cast, use_psum_layout=use_psum_layout,
+                ensure_zero_padding=False)
+            first = d[valid_mask].clone()
+            for _ in range(10):
+                d.zero_()
+                deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+                    a, b, d, layout, recipe=recipe, recipe_a=recipe_a, recipe_b=recipe_b,
+                    disable_ue8m0_cast=disable_ue8m0_cast, use_psum_layout=use_psum_layout,
+                    ensure_zero_padding=False)
+                assert_check(torch.equal(d[valid_mask], first), f'nondeterministic: {n=}, {k=}, {use_psum_layout=}')
+            diff = calc_diff(first, ref_d[valid_mask])
+            assert_check(diff < quant_config.max_diff(), f'short-tail diff too high: {n=}, {k=}, {use_psum_layout=}, {diff:.5f}')
+            outputs[use_psum_layout] = first
+        assert_check(torch.equal(outputs[False], outputs[True]), f'row_ids vs psum mismatch: {n=}, {k=}')
+    print(' > Passed all short-tail boundary cases\n')
 
 
 def test_m_grouped_gemm_masked() -> None:
@@ -446,5 +513,6 @@ if __name__ == '__main__':
 
     test_gemm()
     test_m_grouped_gemm_contiguous()
+    test_m_grouped_gemm_contiguous_short_tails()
     test_m_grouped_gemm_masked()
     test_k_grouped_gemm_contiguous()
