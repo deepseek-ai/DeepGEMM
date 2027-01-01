@@ -715,6 +715,69 @@ def test_sparse_mqa_logits() -> None:
               f'{relu_per_sm_cycle:4.1f} relu/cyc/SM ',
               f'(full {full_t * 1e6:6.1f} us, {full_t / sparse_t:5.2f}x{comparison})')
         torch.cuda.empty_cache()
+
+    if not JIT_DRY_RUN and os.getenv('CUDA_LAUNCH_BLOCKING') != '1' and os.getenv('PYTORCH_NO_CUDA_MEMORY_CACHING') != '1':
+        # Contiguous and paged metadata graphs captured on one fresh stream each own their workspace.
+        capture_stream = torch.cuda.Stream()
+        num_q_tokens, num_heads, sparse_block_kv, num_max_sparse_blocks = 256, 8, 8, 128
+        num_kv_tokens = 4096
+        q_contig = per_token_cast_to_fp8(
+            torch.randn((num_q_tokens, num_heads, head_dim), device='cuda', dtype=torch.bfloat16).view(-1, head_dim),
+            use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+        q_contig = q_contig[0].view(num_q_tokens, num_heads, head_dim), q_contig[1].view(num_q_tokens, num_heads)
+        kv_fp, kv_sf = per_token_cast_to_fp8(
+            torch.randn((num_kv_tokens, head_dim), device='cuda', dtype=torch.bfloat16),
+            use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+        kv_contig = kv_fp, kv_sf.view(num_kv_tokens)
+        weights = to_mqa_weights(torch.randn((num_q_tokens, num_heads), device='cuda', dtype=torch.bfloat16))
+        starts = torch.zeros((num_q_tokens,), device='cuda', dtype=torch.int32)
+        ends = torch.full((num_q_tokens,), num_kv_tokens, device='cuda', dtype=torch.int32)
+        sparse_indices = torch.arange(num_max_sparse_blocks, device='cuda', dtype=torch.int32).repeat(num_q_tokens, 1)
+        ref_meta_contig = deep_gemm.get_sparse_mqa_logits_metadata(
+            starts, ends, num_kv_tokens, sparse_indices, q_contig[0].dtype, sparse_block_kv)
+        ref_out_contig = deep_gemm.fp8_fp4_sparse_mqa_logits(
+            q_contig, kv_contig, weights, ref_meta_contig, num_max_sparse_blocks, sparse_block_kv)
+
+        num_pages = ceil_div(num_kv_tokens, page_kv)
+        page_stride_bytes = ceil_div(page_kv * (head_dim + 4), 128) * 128
+        kv_storage = torch.empty((num_pages, page_stride_bytes), device='cuda', dtype=torch.uint8)
+        kv_cache = kv_storage.as_strided((num_pages, page_kv, 1, head_dim + 4),
+                                         (page_stride_bytes, head_dim + 4, head_dim + 4, 1))
+        kv_pages, _ = kv_cache_cast_to_mxfp8(
+            torch.randn((num_pages, page_kv, 1, head_dim), device='cuda', dtype=torch.bfloat16))
+        kv_cache.copy_(kv_pages)
+        q_paged = q_contig[0].view(num_q_tokens, 1, num_heads, head_dim), q_contig[1].view(num_q_tokens, 1, num_heads)
+        indices = (torch.arange(num_q_tokens, device='cuda', dtype=torch.int32) // 4).contiguous()
+        block_table = torch.arange(num_pages, device='cuda', dtype=torch.int32).repeat(num_q_tokens, 1).contiguous()
+        ref_meta_paged = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+            ends, block_table, indices, page_kv, sparse_indices, q_paged[0].dtype, sparse_block_kv)
+        ref_out_paged = deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
+            q_paged, kv_cache, weights, ref_meta_paged, num_max_sparse_blocks, sparse_block_kv)
+
+        graph_contig, graph_paged = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        out_contig_holder, out_paged_holder = {}, {}
+        with torch.cuda.graph(graph_contig, stream=capture_stream):
+            out_contig_holder['meta'] = deep_gemm.get_sparse_mqa_logits_metadata(
+                starts, ends, num_kv_tokens, sparse_indices, q_contig[0].dtype, sparse_block_kv)
+            out_contig_holder['out'] = deep_gemm.fp8_fp4_sparse_mqa_logits(
+                q_contig, kv_contig, weights, out_contig_holder['meta'], num_max_sparse_blocks, sparse_block_kv)
+        with torch.cuda.graph(graph_paged, stream=capture_stream):
+            out_paged_holder['meta'] = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+                ends, block_table, indices, page_kv, sparse_indices, q_paged[0].dtype, sparse_block_kv)
+            out_paged_holder['out'] = deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
+                q_paged, kv_cache, weights, out_paged_holder['meta'], num_max_sparse_blocks, sparse_block_kv)
+        torch.cuda.synchronize()
+
+        replay_streams = (torch.cuda.Stream(), torch.cuda.Stream())
+        for _ in range(20):
+            with torch.cuda.stream(replay_streams[0]):
+                graph_contig.replay()
+            with torch.cuda.stream(replay_streams[1]):
+                graph_paged.replay()
+            for replay_stream in replay_streams:
+                replay_stream.synchronize()
+        assert_bitwise_equal(out_contig_holder['out'], ref_out_contig, 'Shared capture stream: contiguous sparse MQA')
+        assert_bitwise_equal(out_paged_holder['out'], ref_out_paged, 'Shared capture stream: paged sparse MQA')
     print()
 
 

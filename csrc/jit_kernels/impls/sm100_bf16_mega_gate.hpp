@@ -1,6 +1,9 @@
 #pragma once
 
 #include <format>
+#include <unordered_map>
+
+#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <torch/python.h>
 
 #include <deep_gemm/layout/mega_gate.cuh>
@@ -12,6 +15,32 @@
 
 namespace deep_gemm {
 
+static torch::Tensor get_score_barriers(const torch::TensorOptions& options, const int& num_token_blocks) {
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    DG_HOST_ASSERT(options.device() == stream.device());
+
+    // A captured call must not retain the capture stream's buffer: two graphs
+    // captured on one stream would share it and hang when replayed
+    // concurrently on different streams. Each captured call instead allocates
+    // a private buffer sized to `num_token_blocks` with the lifetime of
+    // `scratch` and zeroes it inside the graph, so replays start from cleared
+    // barriers and capture needs no warm-up.
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None) {
+        return torch::zeros(
+            {static_cast<int64_t>(num_token_blocks), mega_gate_layout::kScoreBarrierLineBytes},
+            options.dtype(torch::kByte));
+    }
+
+    static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> score_barriers_by_stream;
+    auto& score_barriers = score_barriers_by_stream[stream];
+    if (not score_barriers.defined()) {
+        score_barriers = torch::zeros(
+            {mega_gate_layout::kNumMaxTokenBlocks, mega_gate_layout::kScoreBarrierLineBytes},
+            options.dtype(torch::kByte));
+    }
+    return score_barriers;
+}
+
 static void sm100_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& weight,
                                  const std::optional<torch::Tensor>& bias,
                                  const std::optional<torch::Tensor>& image_bias,
@@ -20,7 +49,6 @@ static void sm100_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& we
                                  const std::optional<torch::Tensor>& fix_routing_mask,
                                  const std::optional<torch::Tensor>& force_random,
                                  const mega_gate_layout::RoutingArgs& routing_args,
-                                 const torch::Tensor& score_barriers,
                                  const int& num_tokens, const int& hidden,
                                  const int& num_routed_experts, const int& num_topk) {
     const auto num_aligned_experts = align(num_routed_experts, static_cast<int>(mega_gate_layout::kExpertAlignment));
@@ -32,6 +60,7 @@ static void sm100_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& we
     const auto num_scratch_bytes = mega_gate_layout::Workspace<>::get_num_scratch_bytes(
         num_token_blocks, config.num_split_k, config.block_tokens, num_aligned_experts);
     const auto scratch = torch::empty({static_cast<int64_t>(num_scratch_bytes)}, x.options().dtype(torch::kByte));
+    const auto score_barriers = get_score_barriers(x.options(), num_token_blocks);
 
     const auto tensor_map_x = make_tma_a_desc(cute::UMMA::Major::K, x, num_tokens, hidden,
                                               config.load_block_m, mega_gate_layout::BLOCK_K,

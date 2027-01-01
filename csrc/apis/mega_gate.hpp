@@ -1,29 +1,12 @@
 #pragma once
 
 #include <cmath>
-#include <unordered_map>
-#include <c10/cuda/CUDAGraphsC10Utils.h>
 
 #include "../utils/compatibility.hpp"
 #include "../jit_kernels/impls/sm100_bf16_mega_gate.hpp"
 #include "../utils/layout.hpp"
 
 namespace deep_gemm::mega_gate {
-
-static const torch::Tensor& get_score_barriers(const torch::TensorOptions& options) {
-    const auto stream = at::cuda::getCurrentCUDAStream();
-    DG_HOST_ASSERT(options.device() == stream.device());
-    static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> score_barriers_by_stream;
-    auto& score_barriers = score_barriers_by_stream[stream];
-    if (not score_barriers.defined()) {
-        // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
-        score_barriers = torch::zeros(
-            {mega_gate_layout::kNumMaxTokenBlocks, mega_gate_layout::kScoreBarrierLineBytes},
-            options.dtype(torch::kByte));
-    }
-    return score_barriers;
-}
 
 /**
  * Fuse the BF16 gate GEMM with the MoE top-k gate.
@@ -57,6 +40,11 @@ static const torch::Tensor& get_score_barriers(const torch::TensorOptions& optio
  *     unbiased scores normalized over the top-k sum and scaled by routed_scaling_factor.
  *     unmapped_topk_idx receives the logical top-k indices, and for tokens with fix_routing_mask
  *     set it is also read as the routing to keep (so fix_routing_mask requires it).
+ *     Score barriers are allocated per stream for eager calls; calls sharing
+ *     them must execute in order. A call made during CUDA Graph capture
+ *     allocates its own score barriers with the lifetime of its scratch and
+ *     zeroes them inside the graph, so capture needs no warm-up and graphs
+ *     may be replayed concurrently on different streams.
  */
 static std::tuple<torch::Tensor, torch::Tensor>
 bf16_mega_gate(const torch::Tensor& x,
@@ -171,7 +159,7 @@ bf16_mega_gate(const torch::Tensor& x,
         .routed_scaling_factor = routed_scaling_factor,
     };
     sm100_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
-                         routing_args, get_score_barriers(x.options()), num_tokens, hidden, num_routed_experts, num_topk);
+                         routing_args, num_tokens, hidden, num_routed_experts, num_topk);
     return {topk_idx, topk_weights};
 }
 
