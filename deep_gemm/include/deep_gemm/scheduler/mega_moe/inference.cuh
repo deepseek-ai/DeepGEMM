@@ -262,13 +262,17 @@ struct MegaMoEScheduler {
         task_info_full_barriers[sched_stage_idx].wait(sched_phase);
         task_info = task_infos[sched_stage_idx];
         advance_sched_pipeline();
-        return task_info.is_valid();
+        if (task_info.is_valid()) {
+            release_task_info();
+            return true;
+        }
+        return false;
     }
 
     CUTLASS_DEVICE void release_task_info() const {
-        // Complete metadata reads before the scheduler can overwrite this slot.
-        ptx::fence_acq_rel_cta();
-        task_info_empty_barriers[sched_stage_idx ^ 1].arrive(0u);
+        // Order generic shared-memory reads across CTAs before `st.async.shared::cluster` reuses this slot.
+        cutlass::arch::fence_view_async_shared();
+        ptx::mbarrier_arrive_cluster(task_info_empty_barriers[sched_stage_idx ^ 1], 0u);
     }
 
     CUTLASS_DEVICE uint32_t get_num_tokens(const uint32_t& expert_idx) const {
@@ -453,7 +457,7 @@ struct MegaMoEScheduler {
         const uint32_t num_m_blocks = math::ceil_div(num_tokens, BLOCK_M);
         uint32_t m_block_idx, n_cluster_idx;
         while (true) {
-            task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+            ptx::mbarrier_wait_cluster(task_info_empty_barriers[sched_stage_idx], sched_phase ^ 1);
 
             // Use dynamic scheduling to reduce tailing across shared L1/L2 tile shapes.
             if (not get_next_task_idx<kNumNClusters>(task_count_ptr, num_m_blocks, m_block_idx, n_cluster_idx))
@@ -487,7 +491,7 @@ struct MegaMoEScheduler {
         // schedule slot is released by consumers.
         task_info_t task_info;
         do {
-            task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+            ptx::mbarrier_wait_cluster(task_info_empty_barriers[sched_stage_idx], sched_phase ^ 1);
             task_info = get_next_task();
             if (task_info.is_valid()) publish_task(task_info, lane_idx);
         } while (task_info.is_valid());
@@ -500,7 +504,7 @@ struct MegaMoEScheduler {
 
         // Sentinel.
         publish_task(task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0), lane_idx);
-        task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+        ptx::mbarrier_wait_cluster(task_info_empty_barriers[sched_stage_idx], sched_phase ^ 1);
     }
 };
 

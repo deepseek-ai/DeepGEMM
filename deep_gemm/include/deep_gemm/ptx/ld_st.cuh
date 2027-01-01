@@ -213,6 +213,26 @@ CUTLASS_DEVICE uint32_t mapa_shared(const uint32_t& ptr, const uint32_t& dst_cta
     return mapped;
 }
 
+template <class Barrier>
+CUTLASS_DEVICE void mbarrier_arrive_cluster(const Barrier& barrier, const uint32_t& dst_cta_idx) {
+    const auto mapped_barrier_ptr = mapa_shared(static_cast<uint32_t>(__cvta_generic_to_shared(&barrier)), dst_cta_idx);
+    asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];" ::
+                 "r"(mapped_barrier_ptr) : "memory");
+}
+
+template <class Barrier>
+CUTLASS_DEVICE void mbarrier_wait_cluster(const Barrier& barrier, const uint32_t& phase) {
+    const auto barrier_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(&barrier));
+    asm volatile(
+        "{\n\t"
+        ".reg .pred P1;\n\t"
+        "MBAR_WAIT_%=:\n\t"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 P1, [%0], %1, %2;\n\t"
+        "@!P1 bra MBAR_WAIT_%=;\n\t"
+        "}" ::
+        "r"(barrier_ptr), "r"(phase), "r"(0x989680) : "memory");
+}
+
 template <class T, class Barrier>
 CUTLASS_DEVICE void st_async_cluster(T* dst, const T& src, const uint32_t& dst_cta_idx, Barrier& barrier) {
     DG_STATIC_ASSERT(sizeof(T) % 16 == 0, "Invalid cluster shared store size");
