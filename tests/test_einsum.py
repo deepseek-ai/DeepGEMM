@@ -1,10 +1,12 @@
+import os
 import random
 import torch
 
 import deep_gemm
 from deep_gemm.testing import (
+    JIT_DRY_RUN,
     bench_kineto,
-    assert_check, calc_diff, count_bytes,
+    assert_bitwise_equal, assert_check, calc_diff, count_bytes,
     get_arch_major, test_filter
 )
 from deep_gemm.utils.math import (
@@ -183,6 +185,41 @@ def test_fp8_bhr_hdr_bhd(use_ue8m0: bool = True):
                     assert_stochastic_fp8_matches_fp32_accumulation(
                         output, sfd, lambda out: deep_gemm.fp8_einsum('bhr,hdr->bhd', x_fp8, y_fp8, out),
                         f'FP8 stochastic rounding, {b=}, {h=}, {r=}, {d=}', rows_are_batch_major=False)
+
+                    if b == 4096 and not JIT_DRY_RUN and os.getenv('CUDA_LAUNCH_BLOCKING') != '1' and os.getenv('PYTORCH_NO_CUDA_MEMORY_CACHING') != '1':
+                        # Graphs captured on one fresh stream each own their ready word and replay concurrently.
+                        capture_stream = torch.cuda.Stream()
+                        graph_cases = []
+                        for clamp_sigma in (2.2, 2.8):
+                            cv = clamp_sigma * r ** 0.5
+                            g_out = torch.empty_like(output)
+                            g_sfd = torch.empty_strided(sfd.shape, sfd.stride(), dtype=sfd.dtype, device='cuda')
+                            g_cnt = torch.full((1,), 0xffffffff, device='cuda', dtype=torch.uint32)
+                            expected = d_bf16.clamp(-cv, cv)
+                            ref_fp8, ref_sfd = per_token_cast_to_fp8(
+                                expected.view(b, h * d), use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+                            ref_cnt = (d_bf16.abs() > cv).sum().item()
+                            epilogue = deep_gemm.epilogue.FP8CastWithClamp(
+                                sfd=g_sfd, clamp_value=cv, clamped_count=g_cnt)
+                            graph = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(graph, stream=capture_stream):
+                                deep_gemm.fp8_einsum('bhr,hdr->bhd', x_fp8, y_fp8, g_out, epilogue=epilogue)
+                            graph_cases.append((graph, epilogue, g_out, g_sfd, g_cnt, ref_fp8, ref_sfd, ref_cnt))
+                        torch.cuda.synchronize()
+                        replay_streams = (torch.cuda.Stream(), torch.cuda.Stream())
+                        for _ in range(20):
+                            for (_, _, _, _, g_cnt, _, _, _), replay_stream in zip(graph_cases, replay_streams):
+                                with torch.cuda.stream(replay_stream):
+                                    g_cnt.fill_(0xffffffff)
+                            for (graph, _, _, _, _, _, _, _), replay_stream in zip(graph_cases, replay_streams):
+                                with torch.cuda.stream(replay_stream):
+                                    graph.replay()
+                            for replay_stream in replay_streams:
+                                replay_stream.synchronize()
+                        for case_idx, (_, _, g_out, g_sfd, g_cnt, ref_fp8, ref_sfd, ref_cnt) in enumerate(graph_cases):
+                            assert_check(g_cnt.item() == ref_cnt, f'Shared capture stream {case_idx}: count')
+                            assert_bitwise_equal(g_out.view(b, h * d), ref_fp8, f'Shared capture stream {case_idx}: FP8')
+                            assert_bitwise_equal(g_sfd.contiguous(), ref_sfd, f'Shared capture stream {case_idx}: SF')
                 else:
                     output = z
                     deep_gemm.fp8_einsum('bhr,hdr->bhd', x_fp8, y_fp8, output)

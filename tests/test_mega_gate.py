@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import torch
@@ -5,6 +6,7 @@ import torch.nn.functional as F
 
 import deep_gemm
 from deep_gemm.testing import (
+    JIT_DRY_RUN,
     assert_bitwise_equal,
     assert_check,
     bench_kineto,
@@ -306,6 +308,33 @@ def test_mega_gate_api_contract() -> None:
             check_case(num_tokens, hidden, num_routed_experts, with_unmapped_topk_idx=True)
     finally:
         deep_gemm.use_deterministic_algorithms(False)
+
+    # Graphs captured on one fresh stream each own their score barriers and replay concurrently.
+    if not JIT_DRY_RUN and os.getenv('CUDA_LAUNCH_BLOCKING') != '1' and os.getenv('PYTORCH_NO_CUDA_MEMORY_CACHING') != '1':
+        capture_stream = torch.cuda.Stream()
+        graph_cases = []
+        for seed in (2029, 2030):
+            torch.manual_seed(seed)
+            g_inputs = make_inputs(4096, 5120, 384, use_shared_as_routed=True, with_image_bias=True)
+            g_outputs = make_outputs(g_inputs, use_shared_as_routed=True, with_unmapped_topk_idx=True)
+            ref_outputs = make_outputs(g_inputs, use_shared_as_routed=True, with_unmapped_topk_idx=True)
+            run_mega_gate(g_inputs, ref_outputs, use_shared_as_routed=True)
+            expected = {name: tensor.clone() for name, tensor in ref_outputs.items()}
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                run_mega_gate(g_inputs, g_outputs, use_shared_as_routed=True)
+            graph_cases.append((graph, g_inputs, g_outputs, expected))
+        torch.cuda.synchronize()
+        replay_streams = (torch.cuda.Stream(), torch.cuda.Stream())
+        for _ in range(20):
+            for (graph, _, _, _), replay_stream in zip(graph_cases, replay_streams):
+                with torch.cuda.stream(replay_stream):
+                    graph.replay()
+            for replay_stream in replay_streams:
+                replay_stream.synchronize()
+        for case_idx, (_, _, g_outputs, expected) in enumerate(graph_cases):
+            for name, tensor in g_outputs.items():
+                assert_bitwise_equal(tensor, expected[name], f'Shared capture stream {case_idx}: {name}')
 
 
 if __name__ == '__main__':

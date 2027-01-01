@@ -72,16 +72,26 @@ class FP8CastWithClampEpilogue final: public EpilogueClass {
     torch::Tensor sfd;
     std::optional<float> clamp_value;
     std::optional<torch::Tensor> clamped_count;
+    mutable torch::Tensor captured_clamp_count_ready;
 
-    static uint32_t* get_clamp_count_ready() {
+    uint32_t* get_clamp_count_ready() const {
         const auto stream = c10::cuda::getCurrentCUDAStream();
+        DG_HOST_ASSERT(sfd.device() == stream.device());
+        const auto make_ready = [&]() {
+            return torch::zeros({2}, torch::TensorOptions().device(stream.device()).dtype(torch::kUInt32));
+        };
+        // A captured call must not retain the capture stream's ready word: two
+        // graphs captured on one stream would share it and hang when replayed
+        // concurrently on different streams. Keep a private zeroed buffer on the
+        // epilogue instance across kernel launch.
+        if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None) {
+            captured_clamp_count_ready = make_ready();
+            return static_cast<uint32_t*>(captured_clamp_count_ready.data_ptr());
+        }
         static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> ready_by_stream;
         auto& ready = ready_by_stream[stream];
-        if (not ready.defined()) {
-            // Initialize each stream once, before graph capture.
-            DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
-            ready = torch::zeros({2}, torch::TensorOptions().device(stream.device()).dtype(torch::kUInt32));
-        }
+        if (not ready.defined())
+            ready = make_ready();
         return static_cast<uint32_t*>(ready.data_ptr());
     }
 

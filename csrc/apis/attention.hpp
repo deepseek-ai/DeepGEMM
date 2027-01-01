@@ -281,20 +281,32 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
     return logits;
 }
 
-static const torch::Tensor& get_sparse_mqa_logits_workspace(const torch::TensorOptions& options,
-                                                            const int num_q_tokens) {
+static torch::Tensor get_sparse_mqa_logits_workspace(const torch::TensorOptions& options,
+                                                     const int num_q_tokens) {
     using namespace layout::sparse_mqa_logits;
     constexpr int kNumMaxQTokens = 1 << 20;
-    constexpr int64_t kNumWorkspaceBytes =
-        sizeof(WorkspaceState) + static_cast<int64_t>(kNumMaxQTokens) * sizeof(QBlockInfo);
     DG_HOST_ASSERT(num_q_tokens <= kNumMaxQTokens);
     const auto stream = at::cuda::getCurrentCUDAStream();
     DG_HOST_ASSERT(options.device() == stream.device());
+
+    // A captured call must not retain the capture stream's workspace: two graphs
+    // captured on one stream would share it and mix `WorkspaceState` counters
+    // when replayed concurrently on different streams. Allocate a private
+    // workspace sized to `num_q_tokens` and zero `WorkspaceState` inside the
+    // graph, so replays start from cleared counters without warm-up.
+    if (c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None) {
+        const int64_t num_private_bytes =
+            sizeof(WorkspaceState) + static_cast<int64_t>(num_q_tokens) * sizeof(QBlockInfo);
+        const auto workspace = torch::empty({num_private_bytes}, options.dtype(torch::kByte));
+        workspace.narrow(0, 0, sizeof(WorkspaceState)).zero_();
+        return workspace;
+    }
+
+    constexpr int64_t kNumWorkspaceBytes =
+        sizeof(WorkspaceState) + static_cast<int64_t>(kNumMaxQTokens) * sizeof(QBlockInfo);
     static std::unordered_map<c10::cuda::CUDAStream, torch::Tensor> workspaces;
     auto& workspace = workspaces[stream];
     if (not workspace.defined()) {
-        // Warm up each stream before capture so one-time zeroing is not replayed with the graph.
-        DG_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None);
         workspace = torch::zeros({kNumWorkspaceBytes}, options.dtype(torch::kByte));
     }
     return workspace;
@@ -323,7 +335,7 @@ static torch::Tensor get_sparse_mqa_logits_metadata(const torch::Tensor& cu_seq_
     auto metadata = torch::empty({get_num_metadata_bytes(num_q_tokens, num_max_sparse_blocks, sparse_block_kv,
                                                          split_kv, false, runtime->get_num_sms())},
                                  sparse_kv_block_indices.options().dtype(torch::kUInt8));
-    const auto& workspace = get_sparse_mqa_logits_workspace(metadata.options(), num_q_tokens);
+    const auto workspace = get_sparse_mqa_logits_workspace(metadata.options(), num_q_tokens);
     launch_sm100_sparse_mqa_logits_metadata(false, use_unaligned_ks, 1, num_kv_tokens, 0,
                                             sparse_kv_block_indices, metadata, workspace, split_kv, sparse_block_kv,
                                             cu_seq_len_k_start.data_ptr<int>(), cu_seq_len_k_end.data_ptr<int>(),
@@ -358,7 +370,7 @@ static torch::Tensor get_paged_sparse_mqa_logits_metadata(const torch::Tensor& c
     auto metadata = torch::empty({get_num_metadata_bytes(num_q_tokens, num_max_sparse_blocks, sparse_block_kv,
                                                          split_kv, true, runtime->get_num_sms())},
                                  sparse_kv_block_indices.options().dtype(torch::kUInt8));
-    const auto& workspace = get_sparse_mqa_logits_workspace(metadata.options(), num_q_tokens);
+    const auto workspace = get_sparse_mqa_logits_workspace(metadata.options(), num_q_tokens);
     launch_sm100_sparse_mqa_logits_metadata(true, false, page_kv, 0,
                                             static_cast<int>(block_table.stride(0)), sparse_kv_block_indices,
                                             metadata, workspace, split_kv, sparse_block_kv, nullptr, nullptr,
