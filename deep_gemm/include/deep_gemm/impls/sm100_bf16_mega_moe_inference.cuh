@@ -151,7 +151,8 @@ sm100_bf16_mega_moe_inference_impl(
 
     // Scheduler configs
     constexpr uint32_t kNumScheduleStages = 2;
-    constexpr uint32_t kNumScheduleConsumerThreads = 2 * kNumEpilogueThreads;
+    // 2 CTAs x (epilogue threads + 2 TMA load warps) + 1 leader-CTA MMA warp
+    constexpr uint32_t kNumScheduleConsumerThreads = 2 * kNumEpilogueThreads + (2 * 2 + 1) * 32;
 
     // Shared memory sizes
     // NOTES: BF16 CD output for L1 (2 TMA stages, BLOCK_N/2 post-SwiGLU), BF16 output for L2 (no TMA, a single stage)
@@ -963,8 +964,6 @@ sm100_bf16_mega_moe_inference_impl(
             shared_storage.tmem_full_barriers[accum_stage_idx].wait(accum_phase);
             ptx::tcgen05_after_thread_sync();
 
-            // MMA completion ensures all consumer warps have read the task before its slot is reused.
-            scheduler.release_task_info();
 
             // Compute offsets
             // NOTES: use shuffle here to let NVCC know warp divergence won't happen
